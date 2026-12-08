@@ -12,6 +12,13 @@ func freshInventory(windows: [GhosttyWindow]) -> Inventory {
 @main
 struct WorkerTests {
     @MainActor
+    static func readOnce(_ reader: GhosttyReaderClient) async -> Result<Data, Error> {
+        await withCheckedContinuation { continuation in
+            reader.read { continuation.resume(returning: $0) }
+        }
+    }
+
+    @MainActor
     static func run(_ worker: GhosttyWorker, _ arguments: [String]) async -> Result<Data, Error> {
         await withCheckedContinuation { continuation in
             worker.run(arguments: arguments) { continuation.resume(returning: $0) }
@@ -4977,5 +4984,60 @@ struct WorkerTests {
         try await Task.sleep(nanoseconds: 300_000_000)
         precondition(!cancelledCallback)
         print("PASS: success, large output, independent stderr, failure diagnostics, deadline, cancellation and reuse")
+
+        // One reader answers every read: one process, not one per read.
+        func fakeReader(_ script: String, timeout: TimeInterval = 12) -> GhosttyReaderClient {
+            GhosttyReaderClient(executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script], timeout: timeout)
+        }
+        let steady = fakeReader(#"while read cmd id; do printf '%s +"%s"\n' "$id" "$$"; done"#)
+        let first = String(decoding: try await readOnce(steady).get(), as: UTF8.self)
+        let second = String(decoding: try await readOnce(steady).get(), as: UTF8.self)
+        precondition(first == second && first == "\"\(steady.processIdentifier!)\"", "Each read started a new reader: \(first) \(second)")
+
+        // What the reader couldn't do comes back as the message the menu shows.
+        let refusing = fakeReader(#"while read cmd id; do printf '%s -Ghostty said no\n' "$id"; done"#)
+        guard case .failure(let refusal) = await readOnce(refusing), refusal.localizedDescription == "Ghostty said no" else {
+            fatalError("Reader's error message lost")
+        }
+
+        // A reader that stops answering is replaced; the next read works.
+        let marks = FileManager.default.temporaryDirectory.appendingPathComponent("reader-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: marks, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: marks) }
+        let stalls = fakeReader(#"""
+            while read cmd id; do
+              if [ ! -e "\#(marks.path)/stalled" ]; then touch "\#(marks.path)/stalled"; sleep 30; fi
+              printf '%s +"ok"\n' "$id"
+            done
+            """#, timeout: 0.3)
+        let stalledStart = Date()
+        guard case .failure(let stall) = await readOnce(stalls), case InventoryError.timeout = stall else { fatalError("Stalled reader kept") }
+        precondition(Date().timeIntervalSince(stalledStart) < 2)
+        let stalledPID = stalls.processIdentifier
+        precondition(stalledPID == nil, "A stalled reader is let go")
+        let recovered = String(decoding: try await readOnce(stalls).get(), as: UTF8.self)
+        precondition(recovered == "\"ok\"")
+
+        // A reader that exits mid-read fails that read with what it said, and is replaced.
+        let crashes = fakeReader(#"""
+            while read cmd id; do
+              if [ ! -e "\#(marks.path)/crashed" ]; then touch "\#(marks.path)/crashed"; echo "reader broke" >&2; exit 3; fi
+              printf '%s +"back"\n' "$id"
+            done
+            """#)
+        guard case .failure(let crash) = await readOnce(crashes), crash.localizedDescription == "reader broke" else { fatalError("Crash not reported") }
+        let restarted = String(decoding: try await readOnce(crashes).get(), as: UTF8.self)
+        precondition(restarted == "\"back\"")
+
+        // A cancelled read never answers, even when its reply arrives later; the next read
+        // gets its own answer, not the cancelled one's.
+        let slowReader = fakeReader(#"while read cmd id; do sleep 0.2; printf '%s +"%s"\n' "$id" "$id"; done"#)
+        var cancelledRead = false
+        slowReader.read { _ in cancelledRead = true }
+        slowReader.cancel()
+        let own = String(decoding: try await readOnce(slowReader).get(), as: UTF8.self)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        precondition(!cancelledRead && own == "\"2\"", "Got \(own)")
+        print("PASS: one reader for every read, its messages, stalled and crashed readers replaced, cancelled reads dropped")
     }
 }

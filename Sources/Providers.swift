@@ -730,9 +730,9 @@ final class RemoteAgentCache: @unchecked Sendable {
         return answer?.output
     }
 
-    // The app decorates each inventory its --probe helper sends back. The cache, the ask
-    // and its deadline live here in the app, which lasts; a helper exits after one read,
-    // so a cache there would never be used.
+    // The app decorates each inventory its reader sends back. The cache, the ask and its
+    // deadline live here in the app, which lasts; a reader can be replaced at any read,
+    // so a cache there could be lost.
     func decorate(_ inventory: Inventory) -> Inventory {
         var changed = false
         let windows = inventory.windows.map { window in

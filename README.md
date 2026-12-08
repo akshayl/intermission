@@ -18,7 +18,7 @@ Intermission runs in your Mac's menu bar. Save All sends each Claude Code sessio
 Paste this into Claude Code to download the source and build Intermission on your Mac:
 
 ```text
-Install Intermission for me. Clone https://github.com/akshayl/intermission at tag v0.1.0
+Install Intermission for me. Clone https://github.com/akshayl/intermission at tag v0.1.1
 into ~/intermission, read SETUP.md there, and follow it. Show me what you're about to
 change before you change it, and stop whenever you need me.
 ```

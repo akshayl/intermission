@@ -194,6 +194,8 @@ enum Intermission {
                 fputs(error.localizedDescription + "\n", stderr)
                 exit(1)
             }
+        } else if CommandLine.arguments.contains("--reader") {
+            GhosttyReader.serve()
         } else if CommandLine.arguments.contains("--probe") {
             do {
                 let encoder = JSONEncoder()
@@ -205,6 +207,8 @@ enum Intermission {
                 exit(1)
             }
         } else {
+            // A write to a reader that has just exited must fail, not end the app.
+            signal(SIGPIPE, SIG_IGN)
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
             let delegate = AppDelegate()

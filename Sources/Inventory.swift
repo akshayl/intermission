@@ -190,6 +190,26 @@ enum GhosttyReader {
     return inventoryRows
     """
 
+    // The app keeps one of these running (`--reader`) and asks it for the tabs every
+    // few seconds: "read ID" in, "ID +JSON" or "ID -message" out, one line each. A
+    // new process for every read counted as a new app opening with macOS each time,
+    // about 17,000 a day. Ends when the app closes its end of the pipe.
+    static func serve() -> Never {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        while let request = readLine() {
+            autoreleasepool {
+                let parts = request.split(separator: " ", maxSplits: 1)
+                guard parts.count == 2, parts[0] == "read", let id = Int(parts[1]) else { return }
+                let answer: String
+                do { answer = "+" + String(decoding: try encoder.encode(read()), as: UTF8.self) }
+                catch { answer = "-" + error.localizedDescription.replacingOccurrences(of: "\n", with: " ") }
+                FileHandle.standardOutput.write(Data("\(id) \(answer)\n".utf8))
+            }
+        }
+        exit(0)
+    }
+
     static func read() throws -> Inventory {
         let capturedAt = Date().timeIntervalSince1970
         // Avoid launching or locating Ghostty when it is already absent.
@@ -377,6 +397,7 @@ final class SessionStore: ObservableObject {
     private var updates: Timer?
     private var background: Timer?
     private let worker = GhosttyWorker()
+    private let reader = GhosttyReaderClient()
     private static let hasReadKey = "HasReadGhostty"
 
     init() {}
@@ -438,7 +459,7 @@ final class SessionStore: ObservableObject {
     func refresh() {
         guard !loading, openingTabID == nil else { return }
         loading = true
-        worker.run(arguments: ["--probe"]) { result in
+        reader.read { result in
             self.loading = false
             switch result.flatMap({ data in Result { try JSONDecoder().decode(Inventory.self, from: data) } }) {
                 case .success(let inventory):
@@ -464,6 +485,7 @@ final class SessionStore: ObservableObject {
 
     func open(_ tab: GhosttyTab, in window: GhosttyWindow, completion: @escaping () -> Void) {
         guard openingTabID == nil else { return }
+        reader.cancel()
         worker.cancel()
         loading = false
         openingTabID = tab.id
@@ -480,12 +502,155 @@ final class SessionStore: ObservableObject {
     }
 }
 
+// The menu's reads go to one long-lived `--reader`, started on the first read and
+// replaced only when it stops answering or exits. Each read still has the deadline a
+// one-off helper had: a read that stalls (a permission prompt, a frozen Ghostty) ends
+// that reader, and the next read starts a fresh one.
+@MainActor
+final class GhosttyReaderClient {
+    private let executableURL: URL?
+    private let arguments: [String]
+    private let timeout: TimeInterval
+    private var process: Process?
+    private var input: FileHandle?
+    private var nextID = 0
+    private var pending: (id: Int, completion: (Result<Data, Error>) -> Void)?
+    private var diagnostics = CapturedData()
+
+    init(executableURL: URL? = Bundle.main.executableURL, arguments: [String] = ["--reader"], timeout: TimeInterval = 12) {
+        self.executableURL = executableURL
+        self.arguments = arguments
+        self.timeout = timeout
+    }
+
+    // The running reader, for tests and the log.
+    var processIdentifier: Int32? { process.map(\.processIdentifier) }
+
+    func read(completion: @escaping (Result<Data, Error>) -> Void) {
+        cancel()
+        nextID += 1
+        let id = nextID
+        do {
+            try start()
+            try input?.write(contentsOf: Data("read \(id)\n".utf8))
+        } catch {
+            stop()
+            completion(.failure(error))
+            return
+        }
+        pending = (id, completion)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self, self.pending?.id == id else { return }
+            AppLog.write("reader: no answer in \(Int(self.timeout)) s; stopped")
+            self.stop()
+            self.finish(id, .failure(InventoryError.timeout))
+        }
+    }
+
+    // Drops the read in flight. The reader still finishes it; that answer is ignored.
+    func cancel() { pending = nil }
+
+    private func start() throws {
+        if let process, process.isRunning { return }
+        guard let executableURL else { throw InventoryError.malformed }
+        let child = Process()
+        let toReader = Pipe(), fromReader = Pipe(), errors = Pipe()
+        child.executableURL = executableURL
+        child.arguments = arguments
+        child.standardInput = toReader
+        child.standardOutput = fromReader
+        child.standardError = errors
+        let lines = CapturedData()
+        fromReader.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return }
+            for line in lines.appendLines(chunk) {
+                DispatchQueue.main.async { self?.receive(line) }
+            }
+        }
+        let captured = CapturedData()
+        diagnostics = captured
+        errors.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil; return }
+            captured.appendTail(chunk, limit: 4096)
+        }
+        child.terminationHandler = { [weak self] ended in
+            DispatchQueue.main.async { self?.ended(ended) }
+        }
+        try child.run()
+        process = child
+        input = toReader.fileHandleForWriting
+    }
+
+    private func receive(_ line: Data) {
+        guard let space = line.firstIndex(of: UInt8(ascii: " ")),
+              let id = Int(String(decoding: line[..<space], as: UTF8.self)) else { return }
+        let rest = line[line.index(after: space)...]
+        guard let mark = rest.first else { return }
+        let payload = Data(rest.dropFirst())
+        if mark == UInt8(ascii: "+") { finish(id, .success(payload)) }
+        else {
+            let message = String(decoding: payload, as: UTF8.self)
+            finish(id, .failure(NSError(domain: "Intermission.Automation", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "Couldn’t reach Ghostty. Open this menu again to retry." : message])))
+        }
+    }
+
+    private func ended(_ child: Process) {
+        guard process === child else { return }
+        process = nil
+        input = nil
+        guard let pending else { return }
+        let message = String(decoding: diagnostics.get(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        AppLog.write("reader: exited (\(child.terminationStatus)) during a read")
+        finish(pending.id, .failure(NSError(domain: "Intermission.Automation", code: Int(child.terminationStatus),
+            userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "Couldn’t reach Ghostty. Open this menu again to retry." : message])))
+    }
+
+    private func stop() {
+        guard let child = process else { return }
+        process = nil
+        try? input?.close()
+        input = nil
+        if child.isRunning {
+            child.terminate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+            }
+        }
+    }
+
+    private func finish(_ id: Int, _ result: Result<Data, Error>) {
+        guard let pending, pending.id == id else { return }
+        self.pending = nil
+        pending.completion(result)
+    }
+}
+
 // Each pipe has its own reader; diagnostics cannot corrupt the JSON payload.
 private final class CapturedData: @unchecked Sendable {
     private let lock = NSLock()
     private var storage = Data()
     func set(_ data: Data) { lock.lock(); defer { lock.unlock() }; storage = data }
     func get() -> Data { lock.lock(); defer { lock.unlock() }; return storage }
+    // Adds a chunk and takes out every complete line, without its newline.
+    func appendLines(_ chunk: Data) -> [Data] {
+        lock.lock(); defer { lock.unlock() }
+        storage.append(chunk)
+        var lines: [Data] = []
+        while let end = storage.firstIndex(of: UInt8(ascii: "\n")) {
+            lines.append(Data(storage[storage.startIndex..<end]))
+            storage = Data(storage[storage.index(after: end)...])
+        }
+        return lines
+    }
+    // Keeps only the last `limit` bytes: what a reader said just before it ended.
+    func appendTail(_ chunk: Data, limit: Int) {
+        lock.lock(); defer { lock.unlock() }
+        storage.append(chunk)
+        if storage.count > limit { storage = Data(storage.suffix(limit)) }
+    }
 }
 
 // AppleScript runs on a disposable helper's main thread. Pipes are drained
@@ -559,11 +724,11 @@ final class GhosttyWorker {
 
 
 // What Intermission did and why anything failed, one line each, for whoever has to
-// explain it afterwards. Only the app writes it, not the tests or --probe.
+// explain it afterwards. Only the app writes it, not the tests, --probe or --reader.
 enum AppLog {
     static var url = URL(fileURLWithPath: NSHomeDirectory())
         .appendingPathComponent("Library/Logs/Intermission/intermission.log")
-    static var enabled = Bundle.main.bundleIdentifier != nil && !CommandLine.arguments.contains("--probe")
+    static var enabled = Bundle.main.bundleIdentifier != nil && !CommandLine.arguments.contains("--probe") && !CommandLine.arguments.contains("--reader")
     private static let queue = DispatchQueue(label: "co.electricmonk.intermission.log")
 
     static func write(_ message: String) {
