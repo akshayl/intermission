@@ -30,6 +30,14 @@ struct AppSettings: Codable, Equatable {
     // the program. None by default. Read and kept, never used: a remote Restart
     // reconnects the tab now, so an older settings file still loads.
     var restartVerbs: [String: String]? = nil
+    // The keys that open the menu from any app. None saved means ⇧⌘I; a saved shortcut
+    // with no key means turned off.
+    var menuShortcut: MenuShortcut? = nil
+
+    var effectiveMenuShortcut: MenuShortcut? {
+        guard let menuShortcut else { return .standard }
+        return menuShortcut.isOff ? nil : menuShortcut
+    }
 
     // Read straight from the file, for the helper that reads Ghostty.
     static func rejoinCommands(at url: URL = URL(fileURLWithPath: NSHomeDirectory())
@@ -52,6 +60,8 @@ extension AppSettings {
         enabledSessions = try values.decodeIfPresent([String].self, forKey: .enabledSessions) ?? []
         rejoinCommands = try values.decodeIfPresent([String].self, forKey: .rejoinCommands)
         restartVerbs = try values.decodeIfPresent([String: String].self, forKey: .restartVerbs)
+        // A shortcut that can't be read falls back to ⇧⌘I rather than losing the settings.
+        menuShortcut = try? values.decodeIfPresent(MenuShortcut.self, forKey: .menuShortcut)
     }
 }
 
@@ -89,19 +99,30 @@ final class SettingsStore: ObservableObject {
         save(provider) { $0[keyPath: field] = value }
     }
 
+    // nil turns it off.
+    func setMenuShortcut(_ shortcut: MenuShortcut?) {
+        saveApp { $0.menuShortcut = shortcut ?? .off }
+    }
+
     private func save(_ provider: AgentProvider, _ change: (inout PreparationSettings) -> Void) {
+        saveApp { next in
+            var edited = next.providers[provider.rawValue] ?? PreparationSettings()
+            change(&edited)
+            next.providers[provider.rawValue] = edited
+        }
+    }
+
+    private func saveApp(_ change: (inout AppSettings) -> Void) {
         guard error == nil else { return }
         do {
-            // The settings file can change outside this window. Merge the edited
-            // provider into the latest valid file, never a stale copy.
+            // The settings file can change outside this window. Merge the edit into the
+            // latest valid file, never a stale copy.
             var next = value
             if FileManager.default.fileExists(atPath: url.path) {
                 next = try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: url))
                 guard next.version == 1 else { throw CocoaError(.coderReadCorrupt) }
             }
-            var edited = next.providers[provider.rawValue] ?? PreparationSettings()
-            change(&edited)
-            next.providers[provider.rawValue] = edited
+            change(&next)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

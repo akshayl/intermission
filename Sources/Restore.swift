@@ -47,8 +47,35 @@ struct RestoreRecord: Codable, Equatable {
     var finished: Bool { items.allSatisfy { [.created, .check, .skipped].contains($0.state) } }
     // Requested but never confirmed (a quit or a failed save mid-create) is
     // as unknown as uncertain: nothing is sent for it again.
-    var stopped: Bool { unreadable == true || items.contains { $0.state == .uncertain || $0.state == .requested } }
+    // Dismissed: the user ended it; it holds nothing up and offers no Continue, though its
+    // history stays, so nothing in it is sent again.
+    var stopped: Bool { !dismissed && (unreadable == true || items.contains { $0.state == .uncertain || $0.state == .requested }) }
+    // The tabs it would open now: not open when it was planned, nor done since.
+    var toSend: [RestorePlan.Tab] { items.filter { $0.state == .pending }.map(tab) }
     var tabsOpened: Int { items.filter { [.opened, .created, .check].contains($0.state) }.count }
+    // A send it can't vouch for: requested or uncertain (never sent again), or a tab
+    // opened whose session hasn't been seen. Any kind of tab, local, remote or plain.
+    var outstanding: Bool { !dismissed && (unreadable == true || items.contains { [.requested, .uncertain, .opened].contains($0.state) }) }
+    // A tab with a session that isn't open now can be asked again: one restored and
+    // closed since, or left out because it was open then. What's open is read again
+    // before anything is sent. Plain shells never: nothing tells whether one is open.
+    // Nor a tab left to check (unconfirmed, or its session never seen): it was said it
+    // wouldn't be opened again.
+    // Asked again: it forgets the tab it opened before, so the read before the send
+    // counts that tab like any other. If its session is running there again, it isn't
+    // opened twice.
+    mutating func reopen(_ index: Int) {
+        items[index].state = .pending
+        items[index].note = nil
+        items[index].terminalID = nil
+    }
+    func reopenable(_ index: Int, open: Set<String>, joins: Set<String>) -> Bool {
+        guard [.created, .skipped].contains(items[index].state) else { return false }
+        let tab = tab(items[index])
+        if let id = tab.conversation?.id { return !open.contains(id) }
+        if let command = tab.command { return !joins.contains(command) }
+        return false
+    }
     var uncertainTitles: [String] { items.filter { $0.state == .uncertain || $0.state == .requested }.map(title) }
 
     func tab(_ item: Item) -> RestorePlan.Tab { plan.windows[item.window].tabs[item.tab] }
@@ -78,7 +105,11 @@ struct RestoreRecord: Codable, Equatable {
         self.plan = plan
         startedAt = now
         items = plan.windows.enumerated().flatMap { w, window in
-            window.tabs.enumerated().map { t, tab in Item(window: w, tab: t, state: .pending, conversationID: tab.conversation?.id) }
+            window.tabs.enumerated().map { t, tab in
+                tab.alreadyOpen == true
+                    ? Item(window: w, tab: t, state: .skipped, conversationID: tab.conversation?.id, note: "Already open in another tab.")
+                    : Item(window: w, tab: t, state: .pending, conversationID: tab.conversation?.id)
+            }
         }
     }
 }
@@ -93,11 +124,14 @@ final class RestoreRecords {
 
     // Missing and unreadable are different answers: an unreadable record may
     // hold creates already sent.
+    // A record is this save's only if it was made from this very snapshot: the file
+    // name keeps whole seconds, so another save in the same second would share it.
     func load(_ snapshot: TimeInterval) -> Loaded {
         let file = url(snapshot)
         guard FileManager.default.fileExists(atPath: file.path) else { return .missing }
         guard let data = try? Data(contentsOf: file),
               let record = try? JSONDecoder().decode(RestoreRecord.self, from: data) else { return .unreadable }
+        guard abs(record.snapshot - snapshot) < 0.0005 else { return .missing }
         return .found(record)
     }
 
@@ -260,8 +294,11 @@ enum RestoreRunner {
                     now: () -> TimeInterval = { Date().timeIntervalSince1970 },
                     sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
                     rejoinCommands: [String] = AppSettings.rejoinCommands(),
-                    savedInPlace: () -> SavedInPlace = { SavedInPlace() }) throws -> RestoreRecord {
+                    savedInPlace: () -> SavedInPlace = { SavedInPlace() },
+                    only: Int? = nil) throws -> RestoreRecord {
         var record = initial
+        // One tab's own Restore: that item alone; the rest are left as they are.
+        func wanted(_ index: Int) -> Bool { only.map { $0 == index } ?? true }
         guard record.unreadable != true else { return record }
         func commit() throws { try save(record); progress(record) }
         // The Ghostty run this restore works in (process and start). A
@@ -319,13 +356,13 @@ enum RestoreRunner {
             // open as new ones, and so does the rest of a restore carried on
             // after a stop whose window is already known.
             var joined: OpenWindow?
-            if w == 0, windowID == nil, window.tabs.indices.contains(where: { t in
-                record.items.contains { $0.window == w && $0.tab == t && $0.state == .pending } }), let run = pinned {
+            if w == 0, windowID == nil, record.items.indices.contains(where: { i in
+                record.items[i].window == w && record.items[i].state == .pending && wanted(i) }), let run = pinned {
                 joined = try? ghostty.openWindow(launch: run)
                 windowID = joined?.id
             }
             for (t, tab) in window.tabs.enumerated() {
-                guard let index = record.items.firstIndex(where: { $0.window == w && $0.tab == t }) else { continue }
+                guard let index = record.items.firstIndex(where: { $0.window == w && $0.tab == t }), wanted(index) else { continue }
                 switch record.items[index].state {
                 case .opened, .created, .check, .skipped: continue
                 case .requested, .uncertain:
@@ -720,7 +757,17 @@ enum RestoreError: LocalizedError, Equatable {
 
 // Which save a restore comes from: the one Pause All kept, or the autosave of the last
 // Ghostty run.
-enum RestoreSource: String, Equatable, CaseIterable { case saved, autosaved }
+// Which offer: the autosave, or one of the user's named sets, by the set's id. The set
+// that was the one save before sets had names keeps the id "saved", so `.saved` is it.
+struct RestoreSource: Hashable, CustomStringConvertible {
+    let id: String
+    static let autosaved = RestoreSource(id: "autosaved")
+    static let saved = RestoreSource(id: SavedWorkspaceStore.firstSetID)
+    static func set(_ id: String) -> RestoreSource { RestoreSource(id: id) }
+    var isSaved: Bool { self != .autosaved }
+    var rawValue: String { id }
+    var description: String { id }
+}
 
 // What the menu shows about one restore, until it's done or dismissed.
 struct RestoreOffer: Equatable {
@@ -730,7 +777,24 @@ struct RestoreOffer: Equatable {
     // The saved workspace's name.
     var name: String? = nil
     var running = false
+    // The one tab being restored by its own Restore; nil for Restore All.
+    var restoringItem: Int? = nil
+    // A set listed with nothing Restore All would open: its Restore All is off, and says why.
+    var nothingToRestore = false
+    // Why, in its hover: "all open" isn't always true.
+    var nothingToRestoreReason: String {
+        if record.dismissed { return "Restore All was cleared for these tabs. It can run again after Ghostty restarts." }
+        let sessions = snapshot.windows.flatMap(\.tabs).filter { $0.conversation != nil || $0.rejoin != nil }
+        if !sessions.isEmpty, sessions.allSatisfy(isOpen) { return "All of these tabs are open" }
+        return "Restore All already opened these tabs; any it couldn't confirm aren't opened again"
+    }
     var error: String? = nil
+    // What's open now, saved in place included: a saved tab holding one of these is
+    // already open, and its own Restore is off.
+    var openConversations: Set<String> = []
+    var openJoins: Set<String> = []
+    // A set's: when Save All finished with it, if it did.
+    var finishedAt: TimeInterval? = nil
     // Ghostty isn't running: Resume All opens it first.
     var ghosttyClosed = false
     // That one-click Resume All is waiting for Ghostty to open, or it gave up.
@@ -741,18 +805,47 @@ struct RestoreOffer: Equatable {
 
     var plan: RestorePlan { record.plan }
     var stopped: Bool { record.stopped }
-    // A restore that was started and isn't finished, or can't be read: its holds stand
-    // and its row must be reachable. One predicate for the controller's admission and
-    // the menu's listing.
-    var needsRecovery: Bool {
-        running || launching || record.unreadable == true || record.items.contains { $0.state != .pending }
-    }
+    // A restore under way, or one with a send it can't vouch for (or a record it can't
+    // read): its holds stand and its row must be reachable. Tabs restored one at a time,
+    // or left out as open, aren't that. One predicate for the controller's admission
+    // and the menu's listing.
+    var needsRecovery: Bool { running || launching || record.outstanding || record.stopped }
     var canContinue: Bool { record.unreadable != true && record.stopped }
+    // Nothing of a restore is left unconfirmed: the set can be deleted or saved over. A
+    // tab restored on its own leaves nothing behind once it's seen running.
+    var settled: Bool {
+        !running && !launching && !record.stopped && !record.outstanding
+    }
+
+    // A saved tab is open now: its session, or its remote session, is in a tab.
+    func isOpen(_ tab: WorkspaceSnapshot.Tab) -> Bool {
+        if let id = tab.conversation?.id { return openConversations.contains(id) }
+        if let command = tab.rejoin?.command { return openJoins.contains(command) }
+        return false
+    }
+    // The restore item for a saved tab with a session, local or remote; plain tabs have
+    // none of their own.
+    func item(for tab: WorkspaceSnapshot.Tab) -> Int? {
+        record.items.firstIndex { item in
+            let planned = record.tab(item)
+            if let id = tab.conversation?.id { return planned.conversation?.id == id }
+            if tab.conversation == nil, let command = tab.rejoin?.command { return planned.conversation == nil && planned.command == command }
+            return false
+        }
+    }
+    // Its own Restore can run: not open, planned, and nothing about it unconfirmed.
+    func canRestore(_ tab: WorkspaceSnapshot.Tab) -> Bool {
+        guard !running, !launching, !ghosttyClosed, !record.stopped, !record.dismissed, record.unreadable != true, !isOpen(tab),
+              let index = item(for: tab) else { return false }
+        return record.items[index].state == .pending || record.reopenable(index, open: openConversations, joins: openJoins)
+    }
 
     var message: String? {
         if record.unreadable == true {
             return "Intermission can’t tell which of these tabs it already opened, so it stopped. Check Ghostty, then Dismiss."
         }
+        // Dismissed: that attempt is over, and so is what it said.
+        if record.dismissed { return nil }
         if let first = record.uncertainTitles.first {
             return "Ghostty didn’t confirm the “\(first)” tab, so Restore All stopped. Look for it in Ghostty, then choose Continue to open the rest; “\(first)” won’t be opened again."
         }
@@ -762,9 +855,9 @@ struct RestoreOffer: Equatable {
 
     // "Session" means one conversation; the set of tabs is a workspace. Pause All keeps
     // one, with no name. One row, always "Autosaved".
-    var title: String { source == .saved ? "Saved" : "Autosaved" }
+    var title: String { source.isSaved ? "Saved" : "Autosaved" }
 
-    var counts: String { source == .saved ? Self.counts(snapshot) : autosaveCounts }
+    var counts: String { source.isSaved ? Self.counts(snapshot) : autosaveCounts }
 
     // Every session together, local and remote. A remote one is paused when Pause All
     // disconnected it; a plain shell is only a tab.
@@ -785,7 +878,7 @@ struct RestoreOffer: Equatable {
         let n = tally(snapshot)
         return n.sessions - n.paused
     }
-    var missedSome: Bool { source == .saved && Self.missed(snapshot) > 0 }
+    var missedSome: Bool { source.isSaved && Self.missed(snapshot) > 0 }
     static func counts(tabs: Int, missed: Int) -> String {
         counts(tabs: tabs) + (missed > 0 ? " · \(missed) didn’t save" : "")
     }
@@ -800,14 +893,11 @@ struct RestoreOffer: Equatable {
     // saved, so the newer one shows at a glance.
     var summary: String { saidWhen + " · " + counts }
     var saidWhen: String {
-        switch source {
-        case .saved: return Self.day(snapshot.capturedAt)
-        case .autosaved: return Self.day(snapshot.endedAt ?? snapshot.capturedAt)
-        }
+        source.isSaved ? Self.day(finishedAt ?? snapshot.capturedAt) : Self.day(snapshot.endedAt ?? snapshot.capturedAt)
     }
 
     // The counts are the row's title; under it "Autosaved today at 1:05 AM".
-    var autosavedLine: String { source == .saved ? Self.paused(saidWhen) : Self.autosaved(saidWhen) }
+    var autosavedLine: String { source.isSaved ? Self.paused(saidWhen) : Self.autosaved(saidWhen) }
     // Save All's row says "Saved today at 2:10 PM".
     static func paused(_ day: String) -> String { "Saved" + autosaved(day).dropFirst("Autosaved".count) }
     static func autosaved(_ day: String) -> String { "Autosaved " + lowered(day) }
@@ -817,7 +907,7 @@ struct RestoreOffer: Equatable {
     // What made the save leads the row, with its time: "Saved today at 2:10 PM" or
     // "Autosaved today at 3:53 PM"; the counts go under it.
     static func headline(saved: Bool, day: String) -> String { (saved ? "Saved " : "Autosaved ") + lowered(day) }
-    var headline: String { Self.headline(saved: source == .saved, day: saidWhen) }
+    var headline: String { Self.headline(saved: source.isSaved, day: saidWhen) }
 
     // "Today at 9:41 AM", "Yesterday at…", "Nov 18 at…": on a line of its own.
     static func day(_ time: TimeInterval, calendar: Calendar = .current) -> String {
@@ -835,8 +925,12 @@ struct RestoreOffer: Equatable {
     }
 
     var progress: String {
-        record.items.contains { $0.state == .pending || $0.state == .requested }
-            ? "Restoring \(min(record.tabsOpened + 1, plan.tabCount)) of \(plan.tabCount)…"
+        if let restoringItem, record.items.indices.contains(restoringItem) {
+            return "Restoring " + record.title(record.items[restoringItem]) + "…"
+        }
+        let toOpen = record.items.filter { $0.state != .skipped }.count
+        return record.items.contains { $0.state == .pending || $0.state == .requested }
+            ? "Restoring \(min(record.tabsOpened + 1, toOpen)) of \(toOpen)…"
             : "Waiting for sessions to start…"
     }
 
@@ -860,21 +954,41 @@ struct RestoreOffer: Equatable {
         var offer: RestoreOffer
         switch record {
         case .found(let saved):
-            guard !saved.dismissed, !saved.finished, !saved.plan.windows.isEmpty else { return nil }
+            guard !saved.plan.windows.isEmpty else { return nil }
+            // A restore cleared with Dismiss: the autosave is done with; a set stays
+            // listed, with nothing to restore until a later Ghostty starts it afresh.
+            if saved.dismissed {
+                guard source.isSaved else { return nil }
+                offer = RestoreOffer(snapshot: previous, record: saved)
+                offer.nothingToRestore = true
+                break
+            }
             offer = RestoreOffer(snapshot: previous, record: saved)
+            // Done, unless a tab of it has closed since: then it can come back. A set
+            // you saved stays listed all the same, with nothing to restore.
+            if saved.finished, !saved.items.indices.contains(where: { saved.reopenable($0, open: open, joins: joins) }) {
+                guard source.isSaved else { return nil }
+                offer.nothingToRestore = true
+            }
         case .unreadable:
             var unknown = fresh()
             unknown.unreadable = true
             offer = RestoreOffer(snapshot: previous, record: unknown)
         case .missing:
             let made = fresh()
-            guard made.plan.resumes > 0 || made.plan.rejoins > 0 || (previous.conversations.isEmpty && !previous.windows.contains { $0.tabs.contains { $0.rejoin != nil } }
-                    && made.plan.tabCount > 0) else { return nil }
+            let sends = made.items.filter { $0.state == .pending }.map(made.tab)
+            let something = sends.contains(where: { $0.command != nil }) || (previous.conversations.isEmpty && !previous.windows.contains { $0.tabs.contains { $0.rejoin != nil } }
+                    && !sends.isEmpty)
+            // Nothing it would bring back: the autosave isn't offered; a set is still listed.
+            guard something || source.isSaved else { return nil }
             offer = RestoreOffer(snapshot: previous, record: made)
+            offer.nothingToRestore = !something
         }
         offer.source = source
         offer.name = name
         offer.ghosttyClosed = !inventory.running
+        offer.openConversations = open
+        offer.openJoins = joins
         return offer
     }
 }
@@ -892,12 +1006,14 @@ final class RestoreController {
     private weak var reservations: ConversationReserving?
     private let verifyFor: TimeInterval
     private var current: [RestoreSource: RestoreOffer] = [:]
+    // The sets' sources, newest set first, then the autosave.
+    private var order: [RestoreSource] = [.autosaved]
     // The autosave's offer (kept by this name for the existing callers).
     var offer: RestoreOffer? { current[.autosaved] }
     var savedOffer: RestoreOffer? { current[.saved] }
-    // Shown in this order: the user's save, then the autosave.
+    // Shown in this order: the user's sets, newest first, then the autosave.
     var offers: [RestoreOffer] {
-        RestoreSource.allCases.compactMap { source in
+        order.compactMap { source in
             guard var offer = current[source] else { return nil }
             offer.launching = resumeAfterLaunch?.source == source
             offer.launchFailed = launchFailed == source && !offer.launching
@@ -905,6 +1021,10 @@ final class RestoreController {
         }
     }
     var running: Bool { current.values.contains { $0.running } }
+    // The Claude sessions in the saved tabs offered, for their recaps.
+    var savedSessionIDs: [String] {
+        offers.flatMap { $0.snapshot.conversations.filter { $0.provider == .claude }.map(\.id) }
+    }
     // What each record holds reserved, and the reservations this controller
     // holds. Only these are ever released, never another operation's.
     private var holding: [RestoreSource: RestoreRecord] = [:]
@@ -927,7 +1047,18 @@ final class RestoreController {
         self.reservations = reservations; self.verifyFor = verifyFor
     }
 
-    private func store(_ source: RestoreSource) -> RestoreRecords { source == .saved ? savedRecords : records }
+    // Each set's restores are its own: the first set's where they always were
+    // (restores/saved), every other set's in restores/sets/<id>.
+    private var setRecords: [String: RestoreRecords] = [:]
+    private func records(forSet id: String) -> RestoreRecords {
+        if id == SavedWorkspaceStore.firstSetID { return savedRecords }
+        if let known = setRecords[id] { return known }
+        let made = RestoreRecords(directory: savedRecords.directory.deletingLastPathComponent()
+            .appendingPathComponent("sets", isDirectory: true).appendingPathComponent(id, isDirectory: true))
+        setRecords[id] = made
+        return made
+    }
+    private func store(_ source: RestoreSource) -> RestoreRecords { source.isSaved ? records(forSet: source.id) : records }
 
     // A conversation Restore couldn't confirm that has since shown up in its
     // tab is restored after all.
@@ -984,24 +1115,26 @@ final class RestoreController {
         }
         let autoLoaded = confirmSeen(previous.map { records.load($0.capturedAt) } ?? .missing, in: records, inventory)
 
-        // The saved workspace. A restore of it that finished or was dismissed
-        // in an earlier Ghostty run is kept aside, so it can be restored again.
-        let saved = savedStore.current
-        var savedLoaded = RestoreRecords.Loaded.missing
-        if let saved {
+        // The sets. A restore of one that finished or was dismissed in an earlier
+        // Ghostty run is kept aside, so it can be restored again.
+        var sets: [(source: RestoreSource, saved: SavedWorkspace, loaded: RestoreRecords.Loaded)] = []
+        for saved in savedStore.sets {
             // By the snapshot's own time, the key its restore is filed under;
             // `savedAt` is a moment later and can round to another second.
-            savedLoaded = savedRecords.load(saved.snapshot.capturedAt)
-            if case .found(let done) = savedLoaded, done.finished || done.dismissed,
+            let setRecords = records(forSet: saved.setID)
+            var loaded = setRecords.load(saved.snapshot.capturedAt)
+            // So is one partly restored, one tab at a time, with nothing left unconfirmed:
+            // the tabs it opened went with that Ghostty.
+            if case .found(let done) = loaded, done.dismissed || !done.outstanding,
                let launch, done.startedAt < launch - 1,
-               (try? savedRecords.setAside(saved.snapshot.capturedAt, now: now, label: "done")) != nil {
-                savedLoaded = .missing
+               (try? setRecords.setAside(saved.snapshot.capturedAt, now: now, label: "done")) != nil {
+                loaded = .missing
             }
-            savedLoaded = confirmSeen(savedLoaded, in: savedRecords, inventory)
+            sets.append((.set(saved.setID), saved, confirmSeen(loaded, in: setRecords, inventory)))
         }
 
         var merged: [String: String] = [:]
-        for loaded in [autoLoaded, savedLoaded] {
+        for loaded in [autoLoaded] + sets.map(\.loaded) {
             if case .found(let record) = loaded, !record.dismissed,
                now - (record.finishedAt ?? record.startedAt) < Self.notesLast || !record.finished {
                 merged.merge(record.notes) { first, _ in first }
@@ -1012,37 +1145,45 @@ final class RestoreController {
         let savedInPlace = reservations?.savedInPlace ?? SavedInPlace()
         var next: [RestoreSource: RestoreOffer] = [:]
         next[.autosaved] = RestoreOffer.candidate(previous: previous, record: autoLoaded, inventory: inventory, savedInPlace: savedInPlace, now: now)
-        // Pause All's save is kept until the next Pause All, and the autosave never
-        // overwrites it. It's offered once the Ghostty it was made in has quit or has no
-        // windows (until then its tabs are still open, paused in place), and always
-        // while a restore of it is unfinished, so its Continue/Dismiss stay reachable.
+        // A set is kept until saved over or deleted, and the autosave never overwrites it.
         // An unreadable record counts as unresolved, never as absent history.
-        if let saved, let offer = RestoreOffer.candidate(previous: saved.snapshot, record: savedLoaded, inventory: inventory,
-                                                         source: .saved, name: saved.name, savedInPlace: savedInPlace, now: now) {
-            let stillOpen = (inventory?.running ?? false) && !(inventory?.windows.isEmpty ?? true)
-                && Self.sameLaunch(saved.snapshot.ghosttyLaunchedAt, launch)
-            if offer.needsRecovery || !stillOpen { next[.saved] = offer }
+        // Every set is listed, always, on its own card: if a set could be hidden behind
+        // the open tabs' card, one set of the same tabs could vanish behind another.
+        for set in sets {
+            guard var offer = RestoreOffer.candidate(previous: set.saved.snapshot, record: set.loaded, inventory: inventory,
+                                                     source: set.source, name: set.saved.displayName, savedInPlace: savedInPlace, now: now)
+            else { continue }
+            offer.finishedAt = set.saved.finishedAt
+            // Hidden only while its own tabs are all still open as saved, in the same
+            // Ghostty run: that run's own row stands for it then. Any other set, or this
+            // one once its tabs have changed, is offered.
+            next[set.source] = offer
         }
-        // The autosave of those same tabs isn't offered beside it: one row.
-        if let shown = next[.saved], let auto = next[.autosaved], !auto.needsRecovery,
-           auto.snapshot.sameTabs(as: shown.snapshot) {
+        // The autosave of the same tabs as a set isn't offered beside it: one row.
+        if let auto = next[.autosaved], !auto.needsRecovery,
+           sets.contains(where: { next[$0.source].map { auto.snapshot.sameTabs(as: $0.snapshot) } ?? false }) {
             next[.autosaved] = nil
         }
-        // Nor once that save has been reopened or dismissed: the autosave made as
+        // Nor once that set has been reopened or dismissed: the autosave made as
         // Ghostty quit holds the same tabs, and would offer them all again.
-        if let saved, case .found(let done) = savedLoaded, done.finished || done.dismissed,
-           let auto = next[.autosaved], !auto.needsRecovery, auto.snapshot.sameTabs(as: saved.snapshot) {
+        if let auto = next[.autosaved], !auto.needsRecovery, sets.contains(where: { set in
+            if case .found(let done) = set.loaded, done.finished || done.dismissed { return auto.snapshot.sameTabs(as: set.saved.snapshot) }
+            return false
+        }) {
             next[.autosaved] = nil
         }
+        order = sets.map(\.source) + [.autosaved]
         // A message about the last attempt stays until the next one.
-        for source in RestoreSource.allCases where next[source]?.record.snapshot == current[source]?.record.snapshot {
+        for source in order where next[source]?.record.snapshot == current[source]?.record.snapshot {
             next[source]?.error = current[source]?.error
         }
         current = next
         // After a restart too: whatever may already have been sent stays reserved.
         holding = [:]
         if case .found(let record) = autoLoaded { holding[.autosaved] = record } else { holding[.autosaved] = next[.autosaved]?.record }
-        if case .found(let record) = savedLoaded { holding[.saved] = record } else { holding[.saved] = next[.saved]?.record }
+        for set in sets {
+            if case .found(let record) = set.loaded { holding[set.source] = record } else { holding[set.source] = next[set.source]?.record }
+        }
         own(allHeld)
         onChange?()
     }
@@ -1050,7 +1191,7 @@ final class RestoreController {
     // What must stay reserved for a record that isn't running: conversations
     // sent but unconfirmed (requested, uncertain, opened); all of them if the
     // record can't be read; none once dismissed or finished.
-    static func held(_ record: RestoreRecord?) -> Set<String> {
+    nonisolated static func held(_ record: RestoreRecord?) -> Set<String> {
         guard let record, !record.dismissed else { return [] }
         if record.unreadable == true { return Set(record.plan.windows.flatMap(\.tabs).compactMap { $0.conversation?.id }) }
         return record.conversations(in: [.requested, .uncertain, .opened])
@@ -1076,9 +1217,13 @@ final class RestoreController {
         own(allHeld)
     }
 
-    func restore(_ source: RestoreSource = .autosaved) {
+    // `item`: one saved tab's own Restore, that item of the same record, so Restore All
+    // and it never open one tab twice. A tab restored before and closed since can be
+    // asked again; what's open is read before anything is sent, as always.
+    func restore(_ source: RestoreSource = .autosaved, item: Int? = nil) {
         // One restore at a time: the second would open its tabs among the first's.
-        guard !running, var offer = current[source], !offer.stopped, !offer.ghosttyClosed else { return }
+        guard !running, var offer = current[source], !offer.stopped, !offer.ghosttyClosed,
+              item != nil || !offer.nothingToRestore else { return }
         let records = store(source)
         // Always run from what's on disk, never from the menu's copy: a create
         // saved as requested must not be sent again.
@@ -1087,9 +1232,22 @@ final class RestoreController {
         case .unreadable: offer.record.unreadable = true
         case .missing: break
         }
+        // What has closed since comes back: that one tab, or for Restore All every one.
+        if let item {
+            guard offer.record.items.indices.contains(item), !offer.record.stopped, !offer.record.dismissed else { return }
+            if offer.record.items[item].state != .pending {
+                guard offer.record.reopenable(item, open: offer.openConversations, joins: offer.openJoins) else { return }
+                offer.record.reopen(item)
+            }
+        } else if !offer.record.stopped {
+            for index in offer.record.items.indices where offer.record.reopenable(index, open: offer.openConversations, joins: offer.openJoins) {
+                offer.record.reopen(index)
+            }
+        }
         guard !offer.stopped, !offer.record.finished else {
             hold(source, offer.record)
-            current[source] = offer.record.finished ? nil : offer
+            current[source] = offer
+            if offer.record.finished { ended(source, offer.record) }
             onChange?()
             return
         }
@@ -1097,24 +1255,26 @@ final class RestoreController {
         // saved row's Resume can't open one at the same time. The other restore's
         // unconfirmed sends block this one too: this controller already owns those
         // reservations, so reserve() alone wouldn't report them.
-        let othersHeld = RestoreSource.allCases.filter { $0 != source }
+        let othersHeld = holding.keys.filter { $0 != source }
             .reduce(into: Set<String>()) { $0.formUnion(Self.held(holding[$1])) }
         holding[source] = offer.record
-        let wanted = offer.record.conversations(in: [.pending, .opened])
+        let wanted = item.map { Set([offer.record.items[$0].conversationID].compactMap { $0 }) }
+            ?? offer.record.conversations(in: [.pending, .opened])
         let busy = own(allHeld, keeping: wanted).intersection(wanted)
-        for index in offer.record.items.indices where offer.record.items[index].state == .pending {
+        for index in offer.record.items.indices where offer.record.items[index].state == .pending && (item == nil || item == index) {
             if let id = offer.record.items[index].conversationID, othersHeld.contains(id) {
                 offer.record.items[index].state = .skipped
                 offer.record.items[index].note = "An earlier Restore All may already have opened this session. Check Ghostty."
             }
         }
-        for index in offer.record.items.indices where offer.record.items[index].state == .pending {
+        for index in offer.record.items.indices where offer.record.items[index].state == .pending && (item == nil || item == index) {
             if let id = offer.record.items[index].conversationID, busy.contains(id) {
                 offer.record.items[index].state = .skipped
                 offer.record.items[index].note = "A save or restore was already under way."
             }
         }
         offer.running = true
+        offer.restoringItem = item
         offer.error = nil
         current[source] = offer
         onChange?()
@@ -1132,11 +1292,12 @@ final class RestoreController {
                         self.notes.merge(record.notes) { _, new in new }
                         self.onChange?()
                     }
-                }, verifyFor: verifyFor, savedInPlace: savedInPlace)
+                }, verifyFor: verifyFor, savedInPlace: savedInPlace, only: item)
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.current[source]?.running = false
+                self.current[source]?.restoringItem = nil
                 var record = self.current[source]?.record
                 switch result {
                 case .success(let finished): record = finished
@@ -1150,7 +1311,7 @@ final class RestoreController {
                     }
                     self.current[source]?.error = (error as? RestoreError)?.errorDescription
                         ?? "Restore All couldn’t save its progress, so it stopped. " + error.localizedDescription
-                    AppLog.write("restore \(source.rawValue): stopped: \(error)")
+                    AppLog.write("restore \(source.id): stopped: \(error)")
                 }
                 if let record {
                     self.current[source]?.record = record
@@ -1158,7 +1319,7 @@ final class RestoreController {
                     // Anything that may have been sent stays reserved until it's
                     // confirmed, continued or dismissed; the rest is released.
                     self.hold(source, record)
-                    if record.finished { self.current[source] = nil }
+                    if record.finished { self.ended(source, record) }
                 }
                 self.onChange?()
             }
@@ -1172,7 +1333,7 @@ final class RestoreController {
         guard (try? store(source).save(accepted)) != nil else { return }
         current[source]?.record = accepted
         hold(source, accepted)
-        if accepted.finished { current[source] = nil; onChange?() } else { restore(source) }
+        if accepted.finished { ended(source, accepted); onChange?() } else { restore(source) }
     }
 
     func openGhostty() {
@@ -1225,37 +1386,72 @@ final class RestoreController {
         record.dismissed = true
         guard (try? records.save(record)) != nil else { return }
         hold(source, nil)
-        current[source] = nil
+        ended(source, record)
         notes = [:]
         onChange?()
+    }
+
+    // A restore of a card has ended (finished, continued to the end, or dismissed): the
+    // autosave's card goes; a set's stays, with its record as it now stands and nothing
+    // for Restore All to do until a refresh sees a tab of it closed.
+    private func ended(_ source: RestoreSource, _ record: RestoreRecord) {
+        guard source.isSaved, var offer = current[source] else { current[source] = nil; return }
+        offer.record = record
+        offer.running = false
+        offer.restoringItem = nil
+        offer.nothingToRestore = true
+        current[source] = offer
     }
 
     // Why the saved workspace can't be replaced or deleted now: its restore is running,
     // or holds sends it couldn't confirm (requested, uncertain, opened, or an unreadable
     // record). Replacing it would drop that record from view and its reservations with
     // it.
-    var savedRestoreUnresolved: String? {
-        guard let offer = current[.saved] else {
-            return Self.held(holding[.saved]).isEmpty ? nil
+    func unresolved(_ source: RestoreSource) -> String? {
+        guard let offer = current[source] else {
+            return Self.held(holding[source]).isEmpty ? nil
                 : "Restore All stopped partway"
         }
         if offer.running { return "Restore All is still running" }
-        if offer.stopped || !Self.held(holding[.saved]).isEmpty {
+        if offer.stopped || !Self.held(holding[source]).isEmpty {
             return "Restore All stopped partway"
         }
         return nil
     }
+    var savedRestoreUnresolved: String? { unresolved(.saved) }
 
-    // Removes the saved workspace (kept in saved-history). Not while its
-    // restore runs or has stopped with tabs unconfirmed: Continue or Dismiss first.
+    // Removes a set (kept in saved-history). Not while its restore runs or has
+    // stopped with tabs unconfirmed: Continue or Dismiss first.
     @discardableResult
-    func deleteSaved() -> Bool {
-        if savedRestoreUnresolved != nil { return false }
-        guard (try? savedStore.delete(now: Date().timeIntervalSince1970)) != nil else { return false }
-        hold(.saved, nil)
-        current[.saved] = nil
+    func delete(_ source: RestoreSource) -> Bool {
+        guard source.isSaved, unresolved(source) == nil else { return false }
+        guard (try? savedStore.delete(id: source.id, now: Date().timeIntervalSince1970)) != nil else { return false }
+        hold(source, nil)
+        current[source] = nil
+        order.removeAll { $0 == source }
         onChange?()
         return true
+    }
+    @discardableResult
+    func deleteSaved() -> Bool { delete(.saved) }
+
+    // Renames a set from its card. Nil when done (or nothing changed); otherwise why not,
+    // in words for the card. Not while its restore runs or has stopped partway.
+    func rename(_ source: RestoreSource, to name: String) -> String? {
+        guard source.isSaved else { return nil }
+        if let why = unresolved(source) { return why }
+        let result: SavedWorkspaceStore.Renamed
+        do { result = try savedStore.rename(id: source.id, to: name, now: Date().timeIntervalSince1970) }
+        catch { return "Couldn't rename this set" }
+        switch result {
+        case .taken: return "Name already used"
+        case .missing: return "This set is no longer saved"
+        case .unchanged: return nil
+        case .renamed:
+            if case .found(let saved) = savedStore.load(id: source.id) { current[source]?.name = saved.displayName }
+            onChange?()
+            return nil
+        }
     }
 }
 

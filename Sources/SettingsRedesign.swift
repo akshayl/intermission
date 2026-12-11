@@ -5,27 +5,36 @@ import SwiftUI
 // detail page with its title, section headings and rounded cards of rows (icon, title,
 // grey description; control on the right; hairlines between rows).
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case status, beforePausing
+    case general, status, beforePausing
     var id: String { rawValue }
-    var title: String { self == .status ? "Status" : "Before Saving" }
-    var symbol: String { self == .status ? "waveform" : "tray.and.arrow.down" }
-    var subtitle: String {
-        self == .status ? "How the menu shows what each tab is doing."
-            : "What Intermission asks Claude to do before it saves and closes a session."
+    var title: String {
+        switch self {
+        case .general: return "General"
+        case .status: return "Status"
+        case .beforePausing: return "Before Saving"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .general: return "gearshape"
+        case .status: return "waveform"
+        case .beforePausing: return "tray.and.arrow.down"
+        }
     }
 }
 
 struct SettingsRedesignView: View {
     @ObservedObject var store: SettingsStore
     @ObservedObject var styles = MarkStyleStore.shared
-    @ViewState var section: SettingsSection? = .beforePausing
+    // Opens on the first page in the sidebar.
+    @ViewState var section: SettingsSection? = SettingsSection.allCases.first
 
     var body: some View {
         NavigationSplitView {
             SettingsSidebar(section: $section)
                 .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
         } detail: {
-            SettingsDetail(section: section ?? .beforePausing, store: store, styles: styles)
+            SettingsDetail(section: section ?? .general, store: store, styles: styles)
         }
         .navigationTitle("Intermission Settings")
         .frame(minWidth: 720, minHeight: 520)
@@ -49,10 +58,9 @@ struct SettingsDetail: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Text(section.title).font(.system(size: 26, weight: .bold))
-                Text(section.subtitle).font(.system(size: 13)).foregroundStyle(.secondary)
-                    .padding(.top, 4).padding(.bottom, 26)
+                Text(section.title).font(.system(size: 26, weight: .bold)).padding(.bottom, 22)
                 switch section {
+                case .general: GeneralPane(store: store)
                 case .beforePausing: BeforePausingPane(store: store)
                 case .status: StatusPane(styles: styles)
                 }
@@ -112,8 +120,9 @@ struct BeforePausingPane: View {
         // Codex's card comes back when saving Codex works; its settings are kept in the
         // file meanwhile.
         group(.claude)
-        Text(store.error ?? "Changes save automatically.")
-            .font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 4)
+        if let error = store.error {
+            Text(error).font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 4)
+        }
     }
 
     // Each control edits only its own agent's settings, through the store's
@@ -136,12 +145,18 @@ struct BeforePausingPane: View {
         let preparation = store.preparation(provider)
         SettingsCard.heading(provider.displayName)
         SettingsCard.card {
-            SettingsCard.row("text.bubble", "Run a wrap-up instruction", "Sent when you click Save; Intermission waits for it to finish.") {
+            SettingsCard.row("text.bubble", "Run a wrap-up instruction", "Send an instruction to each Claude session before saving it.") {
                 Toggle("Run a wrap-up instruction", isOn: binding(provider, \.enabled)).toggleStyle(.switch).labelsHidden()
             }
             SettingsCard.hairline
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 12) { SettingsCard.icon("text.cursor"); Text("Instruction").font(.system(size: 13)) }
+                HStack(spacing: 12) {
+                    SettingsCard.icon("text.cursor")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Instruction").font(.system(size: 13))
+                        Text("What each session is asked to do before it’s saved.").font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                }
                 TextField("Instruction", text: binding(provider, \.instruction), prompt: Text("Write down where you got to and what’s next"), axis: .vertical)
                     .textFieldStyle(.roundedBorder).lineLimit(1...4).labelsHidden()
                     .accessibilityLabel("Wrap-up instruction for " + provider.displayName)
@@ -161,7 +176,7 @@ struct BeforePausingPane: View {
             }
             .padding(.vertical, 14).disabled(!preparation.enabled)
             SettingsCard.hairline
-            SettingsCard.row("timer", "Wait up to", "If it takes longer, the session stays open.") {
+            SettingsCard.row("timer", "Wait up to", "How long to wait for the instruction to finish. A session still working after that stays open.") {
                 Stepper(value: binding(provider, \.timeoutMinutes), in: 5...120, step: 5) {
                     Text("\(preparation.timeoutMinutes) minutes").monospacedDigit()
                 }
@@ -194,7 +209,7 @@ struct StatusPane: View {
                     SettingsCard.icon("waveform")
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Style").font(.system(size: 13))
-                        Text("Each tile shows Thinking, Ready and Needs you, left to right.")
+                        Text("How Intermission shows a tab that’s thinking, ready or needs you.")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
                 }
@@ -237,5 +252,51 @@ struct StyleTile: View {
         .buttonStyle(.plain)
         .accessibilityLabel(StatusPane.name(style) + " style")
         .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+}
+
+
+// Open at login and the keyboard shortcut.
+struct GeneralPane: View {
+    @ObservedObject var store: SettingsStore
+    @ViewState private var loginOn = LoginItem.isOn
+    @ViewState private var loginError: String?
+    // Set by the app when macOS refuses the shortcut.
+    @ObservedObject private var hotKeyState = HotKeyState.shared
+
+    var body: some View {
+        SettingsCard.card {
+            SettingsCard.row("power", "Open at login", "Start Intermission when you log in to your Mac.") {
+                Toggle("Open at login", isOn: Binding(get: { loginOn }, set: { on in
+                    loginError = LoginItem.set(on)
+                    loginOn = LoginItem.isOn
+                })).toggleStyle(.switch).labelsHidden()
+            }
+            if let loginError { SettingsCard.problem(loginError) }
+            SettingsCard.hairline
+            SettingsCard.row("command", "Keyboard shortcut", "Open Intermission from any app.") {
+                ShortcutRecorder(shortcut: store.value.effectiveMenuShortcut) { store.setMenuShortcut($0) }
+            }
+            if hotKeyState.refused, store.value.effectiveMenuShortcut != nil {
+                SettingsCard.problem("Another app already uses these keys. Choose others.")
+            }
+        }
+        if let error = store.error {
+            Text(error).font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 4)
+        }
+    }
+}
+
+// Whether macOS took the shortcut.
+@MainActor
+final class HotKeyState: ObservableObject {
+    static let shared = HotKeyState()
+    @Published var refused = false
+}
+
+extension SettingsCard {
+    static func problem(_ text: String) -> some View {
+        Text(text).font(.system(size: 12)).foregroundStyle(Color(nsColor: .systemRed))
+            .padding(.leading, 34).padding(.bottom, 12).padding(.top, -6)
     }
 }

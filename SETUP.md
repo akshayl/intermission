@@ -44,7 +44,7 @@ You can't click macOS permission dialogs. Tell the user:
 
 If they clicked Don't Allow: System Settings → Privacy & Security → Automation → Intermission → Ghostty.
 
-Check: the menu now lists their open tabs. If not, see "If something is wrong".
+Check: its window now lists their open tabs. If not, see "If something is wrong".
 
 ## 5. Choose the prompt
 
@@ -67,7 +67,7 @@ Tabs joined with ssh, mosh, et and `tmux attach` are recognised. If they join wi
 
 ## 7. Start at login
 
-Ask whether Intermission should start at login. If so, tell them: System Settings → General → Login Items & Extensions → **+** → Intermission, in the Applications folder in their home folder.
+Ask whether Intermission should start at login. If so, tell them: click Intermission in the menu bar, press ⌘, for Settings, then General → **Open at login**.
 
 ## 8. See it work
 
@@ -81,8 +81,8 @@ Tell the user what you saw work and what wasn't tried. Save All and Restore All 
 
 ## If something is wrong
 
-- **The menu says it can't reach Ghostty:** the permission in step 4.
+- **The window says it can't reach Ghostty:** the permission in step 4.
 - **A tab isn't recognised:** `claude agents --json` should list that session.
 - **What Intermission did, and when:** `~/Library/Logs/Intermission/intermission.log`
 - **Go back to the app from before an update:** `scripts/setup.sh rollback`
-- **Uninstall:** quit Intermission from its menu, then delete `~/Applications/Intermission.app`. Its saves and settings are in `~/Library/Application Support/Intermission`. Deleting that folder loses any saved tabs, so restore them first. The sessions themselves belong to Claude Code and stay.
+- **Uninstall:** quit Intermission (⌘Q in its window), then delete `~/Applications/Intermission.app`. Its saves and settings are in `~/Library/Application Support/Intermission`. Deleting that folder loses any saved tabs, so restore them first. The sessions themselves belong to Claude Code and stay.

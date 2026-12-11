@@ -2,12 +2,14 @@
 
 **Send your Claude Code sessions a prompt before saving, then restore them after Ghostty restarts.**
 
-Intermission runs in your Mac's menu bar. Save All sends each Claude Code session on your Mac the prompt you set in Settings, such as "Update NOTES.md, then commit your work", waits until it's done, and closes it. After the restart or the update, Restore All restores every tab, in order, each with its own session.
+Intermission lives in your Mac's menu bar. Click it, or press ⇧⌘I, to open a window of your tabs. Save All sends each Claude Code session on your Mac the prompt you set in Settings, such as "Update NOTES.md, then commit your work", waits until it's done, and closes it. After the restart or the update, Restore All restores every tab, in order, each with its own session.
 
-![The Intermission menu: open tabs with Restart and Save, and the saved tabs below](docs/menu.png)
+![The Intermission window: open tabs with Restart and Save, and the saved tabs below](docs/menu.png)
 
 - **Save All** sends your prompt to each Claude Code session on your Mac, saves it once it's done, and tells you when it's safe to quit Ghostty.
-- **Restore All** restores the same tabs, in the same order, with the same sessions.
+- **Named sets:** Save All asks for a name. The same name replaces that set; a new name keeps another. Click a set's name to rename it.
+- **Restore All** restores the same tabs, in the same order, with the same sessions. Open a set to see its tabs and restore just one.
+- **Recaps:** the chevron after a Claude Code session shows its latest recap, so you can see what each one was doing.
 - **Restart** restarts a session in its tab, for a new version of Claude Code or a new MCP server.
 - **Session status:** you see which sessions are thinking, ready, or need you.
 - **Autosave** records your tabs as you work. Restore All can restore them even if you didn't use Save All.
@@ -18,7 +20,7 @@ Intermission runs in your Mac's menu bar. Save All sends each Claude Code sessio
 Paste this into Claude Code to download the source and build Intermission on your Mac:
 
 ```text
-Install Intermission for me. Clone https://github.com/akshayl/intermission at tag v0.1.1
+Install Intermission for me. Clone https://github.com/akshayl/intermission at tag v0.1.2
 into ~/intermission, read SETUP.md there, and follow it. Show me what you're about to
 change before you change it, and stop whenever you need me.
 ```

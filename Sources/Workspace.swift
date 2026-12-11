@@ -31,6 +31,10 @@ struct WorkspaceSnapshot: Codable, Equatable {
         var rejoin: RemoteJoin? = nil
         // That joined tab was disconnected by Pause All: its session counts as paused.
         var detached: Bool? = nil
+        // The agent the far side reported for that joined tab (Claude, Codex), so a saved
+        // remote tab shows its icon with the globe, as its open row does. Older saves have
+        // none: a globe alone.
+        var remoteAgent: AgentProvider? = nil
     }
 
     struct Window: Codable, Equatable {
@@ -91,6 +95,7 @@ struct WorkspaceSnapshot: Codable, Equatable {
                 saved.title = cleanTitle(tab.name, provider: terminal.provider, remote: terminal.remote != nil)
                 saved.provider = terminal.provider
                 if terminal.provider == nil { saved.rejoin = terminal.remote }
+                if terminal.provider == nil, terminal.remote != nil { saved.remoteAgent = terminal.remoteAgent }
                 if terminal.provider == nil, terminal.remote != nil, terminal.detached == true { saved.detached = true }
                 // A save lists its tabs as they were before the pause, not the bare
                 // shell Ghostty shows after it ("~").
@@ -333,6 +338,9 @@ struct RestorePlan: Codable, Equatable {
         var conversation: WorkspaceSnapshot.Conversation? = nil
         // Said in the menu when the tab comes back without its agent.
         var note: String? = nil
+        // Its session was open when the plan was made: kept in the plan, so the saved tab
+        // can still come back once that tab closes, but not sent unless it has.
+        var alreadyOpen: Bool? = nil
     }
     struct Window: Codable, Equatable {
         var tabs: [Tab]
@@ -381,11 +389,6 @@ struct RestorePlan: Codable, Equatable {
                 let folder = folderExists(saved.cwd) ? saved.cwd : home
                 var tab = Tab(title: name, nameOverride: saved.nameOverride, folder: folder)
                 if let conversation = saved.conversation {
-                    if openConversations.contains(conversation.id) {
-                        // Never a second copy of a conversation that's already open.
-                        skipped.append(Skipped(title: name, reason: "Already open in another tab."))
-                        continue
-                    }
                     let key = conversation.provider.rawValue + "/" + conversation.id
                     if scheduled.contains(key) {
                         skipped.append(Skipped(title: name, reason: "Already restored in another tab."))
@@ -396,15 +399,16 @@ struct RestorePlan: Codable, Equatable {
                         tab = Tab(title: name, nameOverride: saved.nameOverride, folder: conversation.cwd,
                                   command: resumeCommand(conversation), conversation: conversation,
                                   note: conversation.paused ? nil : "Not wrapped up before Ghostty closed; it continues from its last reply.")
+                        // Never a second copy of a conversation that's already open.
+                        if openConversations.contains(conversation.id) { tab.alreadyOpen = true }
                     } else {
                         tab.note = "Its folder no longer exists, so the session couldn’t be restored."
                     }
-                } else if saved.provider == nil, let rejoin = saved.rejoin, openJoins.contains(rejoin.command) {
-                    skipped.append(Skipped(title: name, reason: "Already open in another tab."))
-                    continue
                 } else if let rejoin = saved.rejoin, saved.provider == nil, RemoteJoin.isSafeToType(rejoin.command, rejoinCommands: rejoinCommands) {
-                    // Rejoined, not resumed: the session kept running over there.
+                    // Rejoined, not resumed: the session kept running over there. Nor a
+                    // second join of one that's open.
                     tab.command = rejoin.command
+                    if openJoins.contains(rejoin.command) { tab.alreadyOpen = true }
                     if folder != saved.cwd && !saved.cwd.isEmpty { tab.note = "Its folder no longer exists; opened in your home folder." }
                 } else if saved.provider == .codex {
                     tab.note = "Codex couldn’t be identified, so it wasn’t restarted."

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SwiftUI
 
 // A read captured after everything before it (the app's reads carry the time
@@ -72,9 +73,31 @@ struct WorkerTests {
         }
     }
 
+    // An offscreen stand-in for the window's frame: its buttons, the toolbar and a hairline.
+    struct WindowFrame<Toolbar: View, Content: View>: View {
+        let toolbar: Toolbar
+        let content: Content
+        var body: some View {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    ForEach([NSColor.systemRed, .systemYellow, .systemGreen], id: \.self) { Circle().fill(Color(nsColor: $0)).frame(width: 12, height: 12) }
+                    Spacer()
+                    toolbar
+                }.padding(.horizontal, 16).frame(height: 52).background(Color(nsColor: .windowBackgroundColor))
+                Divider()
+                content
+            }
+            .frame(width: 760)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5))
+        }
+    }
+
     @MainActor
     static func render<V: View>(_ view: V, width: CGFloat, appearance: NSAppearance.Name, to url: URL) throws {
-        let hosting = NSHostingView(rootView: view.environment(\.offscreenBackdrop, true))
+        // At most `width` across, as a window that wide would lay it out; a view of
+        // fixed size keeps its own.
+        let hosting = NSHostingView(rootView: view.frame(maxWidth: width))
         hosting.appearance = NSAppearance(named: appearance)
         hosting.frame = NSRect(x: 0, y: 0, width: width, height: 700)
         hosting.layoutSubtreeIfNeeded()
@@ -151,6 +174,129 @@ struct WorkerTests {
         }
         if plainTab { ghosttyTabs.append(GhosttyTab(id: "code", name: "~/code", terminals: [Terminal(id: "t-code", cwd: home + "/code")])) }
         return (Inventory(running: true, windows: [GhosttyWindow(id: "w", tabs: ghosttyTabs)]), operations)
+    }
+
+    // Claude Code's recaps, as its transcripts hold them (2.1.340): a system line with
+    // subtype away_summary and the words in content.
+    static func recapLine(_ text: String, at: String = "2026-12-08T11:19:07.674Z") -> String {
+        let object: [String: Any] = ["type": "system", "subtype": "away_summary", "content": text, "timestamp": at,
+                                     "sessionId": "s", "isMeta": false]
+        return String(data: try! JSONSerialization.data(withJSONObject: object), encoding: .utf8)! + "\n"
+    }
+
+    @MainActor
+    static func recapTests() async throws {
+        // A recap cut short at three lines still shows its age, beside the last line;
+        // the age is in its own text, not the one that's truncated.
+        do {
+            // Yesterday at this time, so it reads "Yesterday" at any hour, DST included.
+            let long = Recap(text: String(repeating: "Moved the billing jobs onto the new queue and checked every retry. ", count: 12),
+                             at: Calendar.current.date(byAdding: .day, value: -1, to: Date())!)
+            let host = NSHostingView(rootView: RecapBlock(recap: long).frame(width: 450))
+            host.frame = NSRect(x: 0, y: 0, width: 450, height: 200); host.layoutSubtreeIfNeeded()
+            let ageWidth = NSHostingView(rootView: Text(long.age()).font(.system(size: 12)).fixedSize()).fittingSize.width
+            precondition(long.age() == "Yesterday" && ageWidth > 20 && host.fittingSize.height < 70, "\(host.fittingSize)")
+            precondition(RecapBlock.fits(full: 45, threeLines: 45) && !RecapBlock.fits(full: 60, threeLines: 45), "Cut short only when it runs past three lines")
+        }
+        print("PASS: a long recap is cut at three lines and keeps its age")
+        // The last recap wins; other lines, a user message quoting the word, a recap
+        // with no words, a broken line and an unfinished last line are passed over.
+        let user = #"{"type":"user","message":{"content":"what is \"away_summary\"?"}}"# + "\n"
+        let empty = #"{"type":"system","subtype":"away_summary","content":"  "}"# + "\n"
+        let lines = recapLine("First recap.", at: "2026-12-08T07:45:56.266Z") + #"{"type":"assistant"}"# + "\n"
+            + recapLine("Second recap.") + user + empty + #"{"type":"system","subtype":"away_summary","content":"cut"# + "\n"
+            + #"{"type":"system","subtype":"turn_duration"}"#
+        let found = RecapReader.latest(in: Data(lines.utf8))
+        precondition(found?.text == "Second recap.", "\(String(describing: found))")
+        precondition(found.map { abs($0.at.timeIntervalSince1970 - 1796728747.674) < 0.01 } == true)
+        precondition(RecapReader.latest(in: Data(user.utf8)) == nil && RecapReader.latest(in: Data()) == nil)
+
+        // Its age, never passing for what the session is doing now.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let now = ISO8601DateFormatter().date(from: "2026-12-08T23:40:00Z")!   // 3:40 PM there
+        func age(_ seconds: TimeInterval) -> String { Recap(text: "", at: now.addingTimeInterval(-seconds)).age(now: now, calendar: calendar) }
+        precondition(age(20) == "just now" && age(12 * 60) == "12 min ago" && age(3 * 3600 + 100) == "3 h ago")
+        precondition(age(20 * 3600) == "Yesterday", age(20 * 3600))
+        precondition(age(3 * 86400).hasPrefix("Dec"), age(3 * 86400))
+
+        // The store: found in the transcript, read again only where it grew, an
+        // unfinished line left for later, a replaced transcript read afresh.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recaps-\(UUID().uuidString)")
+        let folder = root.appendingPathComponent("projects/-Users-example-projects-ops")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("s-ops.jsonl")
+        try Data((#"{"type":"user"}"# + "\n" + recapLine("Getting the build server ready.")).utf8).write(to: file)
+        let suite = "recap-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RecapStore(defaults: defaults, root: root)
+        let tabs = [
+            GhosttyTab(id: "ops", name: "ops", terminals: [Terminal(id: "t-ops", cwd: "/p/ops", provider: .claude, sessionID: "s-ops")]),
+            GhosttyTab(id: "gone", name: "gone", terminals: [Terminal(id: "t-gone", cwd: "/p/gone", provider: .claude, sessionID: "s-none")]),
+            GhosttyTab(id: "far", name: "far", terminals: [Terminal(id: "t-far", cwd: "/", provider: .claude, sessionID: "s-far",
+                remote: RemoteJoin(command: "/bin/hop far", host: "devbox"))]),
+            GhosttyTab(id: "codex", name: "codex", terminals: [Terminal(id: "t-codex", cwd: "/", provider: .codex, sessionID: "s-codex")])]
+        let inventory = Inventory(running: true, windows: [GhosttyWindow(id: "w", tabs: tabs)])
+        precondition(RecapStore.sessionIDs(inventory) == ["s-ops", "s-none"], "only local Claude sessions")
+        func settle(_ check: () -> Bool) async throws {
+            for _ in 0..<100 { if check() { return }; try await Task.sleep(nanoseconds: 20_000_000) }
+            preconditionFailure("recaps never settled")
+        }
+        store.refresh(inventory)
+        try await settle { store.recap("s-ops")?.text == "Getting the build server ready." }
+        precondition(store.recap("s-none") == nil)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((recapLine("The build server is updating.").dropLast() + "").utf8))   // no newline yet
+        store.refresh(inventory)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        precondition(store.recap("s-ops")?.text == "Getting the build server ready.", "an unfinished line waits")
+        try handle.write(contentsOf: Data("\n".utf8))
+        try handle.close()
+        store.refresh(inventory)
+        try await settle { store.recap("s-ops")?.text == "The build server is updating." }
+        try Data(recapLine("A new transcript.").utf8).write(to: file)   // shorter: replaced
+        store.refresh(inventory)
+        try await settle { store.recap("s-ops")?.text == "A new transcript." }
+
+        // A long transcript: only its end is read, from the middle of a line.
+        let long = folder.appendingPathComponent("s-long.jsonl")
+        var filler = Data(repeating: 0x61, count: 1000); filler.append(0x0A)
+        var big = Data(recapLine("Too far back.").utf8)
+        for _ in 0..<(Int(RecapStore.firstReadBytes) / 1000 + 10) { big.append(filler) }
+        big.append(Data(recapLine("Near the end.").utf8))
+        try big.write(to: long)
+        let longTabs = Inventory(running: true, windows: [GhosttyWindow(id: "w", tabs: [GhosttyTab(id: "l", name: "l",
+            terminals: [Terminal(id: "t-l", cwd: "/", provider: .claude, sessionID: "s-long")])] + tabs)])
+        store.refresh(longTabs)
+        try await settle { store.recap("s-long")?.text == "Near the end." }
+
+        // Open and closed, one or all, kept between launches; a session that's gone is
+        // forgotten, and one without a recap never counts as open.
+        precondition(!store.isOpen("s-ops"))
+        store.toggle("s-ops")
+        precondition(store.isOpen("s-ops") && store.allOpen(["s-ops", "s-none"]), "s-none has no recap, so it doesn't count")
+        store.toggleAll(["s-ops", "s-long"])
+        precondition(store.isOpen("s-long") && store.isOpen("s-ops"), "not all open, so all open")
+        store.toggleAll(["s-ops", "s-long"])
+        precondition(!store.isOpen("s-long") && !store.isOpen("s-ops"), "all open, so all closed")
+        store.toggleAll(["s-ops", "s-long"])
+        let reopened = RecapStore(defaults: defaults, root: root)
+        precondition(reopened.open == ["s-ops", "s-long"], "kept between launches")
+        store.refresh(inventory)   // s-long's tab is closed
+        try await settle { !store.open.contains("s-long") }
+        precondition(store.open == ["s-ops"])
+
+        // Which rows have one: a Claude tab open here, not a saved, remote or Codex one.
+        let window = GhosttyWindow(id: "w", tabs: tabs)
+        let local = PanelSession(window: window, tab: tabs[0])
+        precondition(SessionPanel.recapSessionID(local) == "s-ops")
+        for (tab, saved, present) in [(tabs[0], true, false), (tabs[2], false, true), (tabs[3], false, true)] {
+            precondition(SessionPanel.recapSessionID(PanelSession(window: window, tab: tab, present: present, saved: saved)) == nil)
+        }
+        try? FileManager.default.removeItem(at: root)
+        print("PASS: a session's recap comes from its transcript, newest first, read only where it grew, shown with its age, opened one or all, and kept between launches")
     }
 
     @MainActor
@@ -262,11 +408,14 @@ struct WorkerTests {
             && planned[5].nameOverride == "docs" && planned[5].folder == home + "/projects/docs")
         precondition(planned[6].command == nil && planned[6].note == nil && planned[6].folder == home + "/code")
         precondition(plan.resumes == 4 && plan.tabCount == 7)
-        // A conversation already open elsewhere is never opened twice; the
-        // selected tab still points at the same tab.
+        // A conversation already open elsewhere is never opened twice: it stays in the
+        // plan, marked, so the saved tab can come back once that tab closes; its
+        // restore item starts skipped.
         let partial = RestorePlan.make(snapshot, openConversations: ["aaaaaaaa-0000-4000-8000-000000000000"], home: home, folderExists: folders.contains)
-        precondition(partial.skipped == [RestorePlan.Skipped(title: "mobile", reason: "Already open in another tab.")]
-            && partial.windows[0].tabs.count == 6 && partial.windows[0].selectedTab == 1 && partial.windows[0].tabs[1].title == "billing")
+        precondition(partial.skipped.isEmpty && partial.windows[0].tabs.count == 7 && partial.windows[0].selectedTab == 2
+            && partial.windows[0].tabs[0].alreadyOpen == true && partial.windows[0].tabs[1].alreadyOpen == nil)
+        let partialRecord = RestoreRecord(snapshot: 1, plan: partial, now: 2)
+        precondition(partialRecord.items[0].state == .skipped && partialRecord.items[1...].allSatisfy { $0.state == .pending })
         // A folder that's gone: the shell opens at home and says so.
         let gone = RestorePlan.make(snapshot, openConversations: [], home: home, folderExists: { $0 != home + "/code" && $0 != home + "/projects/billing" })
         precondition(gone.windows[0].tabs[6].folder == home && gone.windows[0].tabs[6].note == "Its folder no longer exists; opened in your home folder.")
@@ -275,6 +424,18 @@ struct WorkerTests {
         precondition(RestorePlan.resumeCommand(.init(provider: .claude, id: "x", cwd: "/", executable: "/o'neil/claude", paused: true))
             == "'/o'\\''neil/claude' --resume 'x'")
         print("PASS: the restore plan reopens every tab in order, resumes each conversation in its own folder and never opens one twice")
+        // A remote tab's agent goes into the save, so its saved row shows Claude with the
+        // globe as its open row does; it doesn't make the tabs differ.
+        do {
+            let join = RemoteJoin(command: "/Users/a/.local/bin/hop mobile", host: "devbox")
+            func read(_ agent: AgentProvider?) -> WorkspaceSnapshot {
+                var terminal = Terminal(id: "t", cwd: "/", remote: join); terminal.remoteAgent = agent
+                return WorkspaceSnapshot.capture(Inventory(running: true, windows: [GhosttyWindow(id: "w", tabs: [GhosttyTab(id: "a", name: "mobile on devbox", terminals: [terminal])])]),
+                                                 operations: [:], ghosttyLaunchedAt: 1, now: 2)!
+            }
+            precondition(read(.claude).windows[0].tabs[0].remoteAgent == .claude && read(nil).windows[0].tabs[0].remoteAgent == nil)
+            precondition(read(.claude).sameTabs(as: read(nil)))
+        }
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("workspace-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -456,7 +617,7 @@ struct WorkerTests {
             precondition(note(fresh) == nil, "No autosave line before anything is saved")
             // After a write: the time it was saved, not a warning.
             _ = try fresh.observe(count(3, now - 120))
-            precondition(note(fresh) == AutosaveNote(text: clock(now - 120), warning: false, help: nil, counts: "3 tabs", live: true, blank: true))
+            precondition(note(fresh) == AutosaveNote(text: clock(now - 120), warning: false, help: nil, counts: "3 tabs", live: true, blank: true, snapshot: fresh.current))
             // Seen again unchanged: still the time it last changed.
             _ = try fresh.observe(count(3, now - 60))
             precondition(note(fresh)?.text == clock(now - 120))
@@ -488,7 +649,7 @@ struct WorkerTests {
             precondition(warning?.warning == true && warning?.text.hasPrefix("Autosave isn’t working") == true && warning?.help != nil)
             try FileManager.default.removeItem(at: blocker)
             _ = try broken.observe(count(3, now + 5))
-            precondition(note(broken) == AutosaveNote(text: clock(now + 5), warning: false, help: nil, counts: "3 tabs", live: true, blank: true))
+            precondition(note(broken) == AutosaveNote(text: clock(now + 5), warning: false, help: nil, counts: "3 tabs", live: true, blank: true, snapshot: broken.current))
             precondition(SessionPanel.autosaveNote(savedAt: nil, error: CocoaError(.fileWriteOutOfSpace))?.text
                          == "Autosave isn’t working — the disk is full")
             precondition(SessionPanel.autosaveNote(savedAt: now, error: CocoaError(.fileWriteUnknown))?.text == "Autosave isn’t working")
@@ -530,14 +691,13 @@ struct WorkerTests {
                          "Save All, then a new tab, with an older autosave offered")
             model.restores = [mine, auto]
             precondition(model.liveRow(restorable: true) == working)
-            // The user's save of the open tabs stands beside an older autosave of
-            // others.
-            var asSaved = working!; asSaved.saved = true
-            model.autosave = asSaved
-            model.restores = [auto]
-            precondition(model.liveRow(restorable: false) == asSaved)
-            model.restores = [mine, auto]
-            precondition(model.liveRow(restorable: false) == nil, "Never two rows for one save")
+            // A set of these very tabs is listed: its own card is theirs (restoring saved
+            // ones in place included), never a second card for them.
+            let these = working!.snapshot!
+            let mineOfThese = RestoreOffer(snapshot: these, record: RestoreRecord(snapshot: 1,
+                plan: RestorePlan.make(these, openConversations: [], folderExists: { _ in true }), now: 0), source: .saved)
+            model.restores = [mineOfThese, auto]
+            precondition(model.liveRow(restorable: false) == nil && model.liveRow(restorable: true) == nil, "Never two cards for one set's tabs")
             model.restores = []
         }
         print("PASS: the Autosaved row says when the workspace was last autosaved, names an older day, warns while saving fails, and shows a disabled Resume All while its workspace is open")
@@ -645,6 +805,17 @@ struct WorkerTests {
         precondition(done.items[0].windowID == "w1" && done.items[2].windowID == "w1" && done.items[2].terminalID == "t3")
         precondition(saves.contains { $0.items[0].state == .requested && $0.items[0].terminalID == nil })
         precondition(saves.contains { $0.items[0].state == .opened }, "Opened before it was confirmed")
+        // One saved tab's own Restore: that tab alone, the rest left pending; Restore All
+        // after it opens the rest and never that one again.
+        do {
+            let one = FakeGhostty()
+            let first = try RestoreRunner.run(record: fresh, ghostty: one, save: { _ in }, verifyFor: 0, now: { 5000 }, sleep: { _ in }, only: 2)
+            precondition(one.calls == ["window docs @/docs $ 'claude' --resume 'c2'"], "\(one.calls)")
+            precondition(first.items[2].state == .created && [0, 1, 3].allSatisfy { first.items[$0].state == .pending } && !first.finished)
+            let rest = try RestoreRunner.run(record: first, ghostty: one, save: { _ in }, verifyFor: 0, now: { 5000 }, sleep: { _ in })
+            precondition(rest.finished && one.calls.filter { $0.contains("'c2'") || $0.contains("docs") }.count == 1, "\(one.calls)")
+            precondition(one.calls.contains("tab mobile in w1") && one.calls.contains("tab code in w1"), "The rest join its window: \(one.calls)")
+        }
         // Ghostty doesn't confirm the second tab: it is uncertain, Restore
         // stops, nothing after it is sent, and a re-run sends nothing.
         let failing = FakeGhostty(); failing.failAt = 1
@@ -1156,7 +1327,21 @@ struct WorkerTests {
         precondition(offer.plan.tabCount == 1 && offer.summary.hasSuffix(" · 1 tab"), "A save of plain tabs only is still offered")
         var dismissed = offer.record; dismissed.dismissed = true
         precondition(RestoreOffer.candidate(previous: twoTabs, record: .found(dismissed), inventory: live, now: 0) == nil)
-        precondition(RestoreOffer.candidate(previous: twoTabs, record: .found(done), inventory: live, now: 0) == nil)
+        // Finished: not offered while its sessions are open; once one closes, it can come
+        // back.
+        var twoDone = RestoreRecord(snapshot: now, plan: RestorePlan.make(twoTabs, openConversations: [], folderExists: { _ in true }), now: 0)
+        for index in twoDone.items.indices { twoDone.items[index].state = .created }
+        precondition(RestoreOffer.candidate(previous: twoTabs, record: .found(twoDone), inventory: live, now: 0) == nil)
+        precondition(RestoreOffer.candidate(previous: twoTabs, record: .found(twoDone), inventory: empty, now: 0)?.canRestore(twoTabs.windows[0].tabs[0]) == true)
+        precondition(RestoreOffer.candidate(previous: twoTabs, record: .found(twoDone), inventory: empty, now: 0)?.canRestore(twoTabs.windows[0].tabs[1]) == false,
+                     "A plain shell never comes back twice")
+        // A set's restore that left a tab to check: listed, nothing to restore, and its
+        // reason doesn't claim the tabs are open.
+        var checked = twoDone; checked.items[0].state = .check
+        let unsure = RestoreOffer.candidate(previous: twoTabs, record: .found(checked), inventory: empty, source: .saved, now: 0)
+        precondition(unsure?.nothingToRestore == true && unsure?.nothingToRestoreReason != "All of these tabs are open")
+        let allBack = RestoreOffer.candidate(previous: twoTabs, record: .found(twoDone), inventory: live, source: .saved, now: 0)
+        precondition(allBack?.nothingToRestore == true && allBack?.nothingToRestoreReason == "All of these tabs are open")
         let named = RestoreOffer(snapshot: twoTabs, record: stopped)
         precondition(named.canContinue && named.message?.contains("“code”") == true)
         print("PASS: Restore reserves its conversations, rechecks before each create, confirms each conversation, never repeats an unconfirmed create, and recovers when Ghostty was closed")
@@ -1360,11 +1545,19 @@ struct WorkerTests {
             var launch: TimeInterval? = 100
             let ghost = FakeGhostty()
             let controller = RestoreController(workspace: workspace, ghostty: ghost, launchDate: { launch }, verifyFor: 0)
-            // In the Ghostty run it was saved in, its paused tabs are right there.
+            // In the Ghostty run it was saved in, its paused tabs are right there, as the
+            // autosave records them: the set is listed on its own card, nothing for Restore
+            // All to open (its tabs are saved in place: the card restores them there).
             let oneWindow = Inventory(running: true, windows: [.init(id: "w", tabs: [
                 .init(id: "a", name: "~", terminals: [.init(id: "x0", cwd: "/")])])])
+            var inPlace = named.snapshot; inPlace.capturedAt = 1000.5
+            _ = try workspace.observe(inPlace)
             controller.refresh(oneWindow)
-            precondition(controller.savedOffer == nil && controller.offers.isEmpty)
+            precondition(controller.offers.map(\.source) == [.saved])
+            // Those tabs closed, the same Ghostty still running: the save is offered.
+            _ = try workspace.observe(WorkspaceSnapshot(ghosttyLaunchedAt: 100, capturedAt: 1000.7, windows: [.init(tabs: [.init(title: "~", cwd: "/")])]))
+            controller.refresh(oneWindow)
+            precondition(controller.savedOffer != nil, "Its tabs are gone: offered in the same run")
             // Pause All, quit, open Ghostty again: one row, the user's save, "Saved
             // today at …"; the autosave of the same tabs isn't offered beside it, though
             // it was written later.
@@ -1409,7 +1602,10 @@ struct WorkerTests {
                 .init(id: "a", name: "mobile", terminals: [.init(id: "x1", cwd: "/", provider: .claude, sessionID: c1)]),
                 .init(id: "b", name: "billing", terminals: [.init(id: "x2", cwd: "/", provider: .claude, sessionID: c2)])])])
             controller.refresh(allOpen)
-            precondition(controller.offers.isEmpty, "Rows that would open nothing are hidden")
+            // The autosave that would open nothing is hidden; a set you saved stays listed,
+            // its Restore All off (a set must never vanish).
+            precondition(controller.offers.map(\.source) == [.saved] && controller.savedOffer?.nothingToRestore == true,
+                         "\(controller.offers.map(\.source))")
             // Tabs saved and still open, and an older autosave holding the same ones and
             // one more: it must open only the missing one, not a second tab for each.
             for scenario in ["planned", "journal", "closed", "busy", "shared shell", "shared shell, journal",
@@ -1451,7 +1647,7 @@ struct WorkerTests {
                 switch scenario {
                 case "planned":
                     controller.refresh(shown)
-                    precondition(controller.offer?.plan.tabCount == 1 && controller.offer?.plan.resumes == 1, "\(String(describing: controller.offer?.plan))")
+                    precondition(controller.offer?.record.toSend.count == 1 && controller.offer?.record.toSend.first?.conversation != nil, "\(String(describing: controller.offer?.plan))")
                     // A conversation saved earlier in the shell editor was then joined
                     // from: the tab is editor's, so Restore Tabs types only the join.
                     do {
@@ -1471,7 +1667,7 @@ struct WorkerTests {
                 case "journal":
                     // Planned before they were saved there: the check before each tab decides.
                     controller.refresh(Inventory(running: true, windows: [GhosttyWindow(id: "w", tabs: [])]))
-                    precondition(controller.offer?.plan.tabCount == 5)
+                    precondition(controller.offer?.record.toSend.count == 5)
                 case "closed":
                     // One saved tab was closed since: it comes back, the others don't.
                     tabs.removeLast()
@@ -1499,7 +1695,7 @@ struct WorkerTests {
                     let rows = SessionPanelModel(); rows.update(shown, operations: pause.operations, reset: true)
                     precondition(rows.openSessions.contains { $0.operationID == "s-newer" } && rows.savedConversations.map(\.operationID) == ["s-intermission"])
                     controller.refresh(scenario == "shared shell" ? shown : Inventory(running: true, windows: [GhosttyWindow(id: "w", tabs: [])]))
-                    precondition(controller.offer?.plan.tabCount == (scenario == "shared shell" ? 2 : 5))
+                    precondition(controller.offer?.record.toSend.count == (scenario == "shared shell" ? 2 : 5))
                     expected = ["tab intermission in w", "tab older-only in w"]
                 case "just saved, then reused", "just saved, unreadable":
                     // Saved seconds ago, so the menu still shows it in its tab, whatever
@@ -1514,7 +1710,7 @@ struct WorkerTests {
                     ghost.shells = Inventory(running: true, windows: [GhosttyWindow(id: "w", tabs: tabs)])
                     precondition(recent.matchesRetainedShell(other) && recent.holdsShell(other) == nil)
                     controller.refresh(ghost.shells.map(pause.decorateDetached))
-                    precondition(controller.offer?.plan.tabCount == 2, "Still in the plan while it can't be told")
+                    precondition(controller.offer?.record.toSend.count == 2, "Still to send while it can't be told")
                     expected = scenario.hasSuffix("reused") ? ["tab intermission in w", "tab older-only in w"] : []
                 case "resumed by hand", "unidentified Claude":
                     // Planned while it was closed; by the check, its own tab runs
@@ -1600,7 +1796,8 @@ struct WorkerTests {
             for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
             precondition(ghost.calls.filter { $0.hasPrefix("window") }.count == 1, "\(ghost.calls)")
             controller.refresh(allOpen)
-            precondition(controller.savedOffer == nil && slot.current?.name == "before update")
+            // Restored: still listed, nothing left to restore.
+            precondition(controller.savedOffer?.nothingToRestore == true && slot.current?.name == "before update")
             launch = Date().timeIntervalSince1970 + 60
             controller.refresh(empty)
             precondition(controller.savedOffer != nil, "Offered again in a later Ghostty")
@@ -1635,10 +1832,19 @@ struct WorkerTests {
             }
             let back = open(["mobile", "editor"], claude: [c1, c2])
             controller.refresh(back)
-            precondition(controller.offers.isEmpty, "Everything is open: \(controller.offers.map(\.source))")
-            // The row is the user's save, greyed: the same tabs read as saved, not
-            // autosaved.
-            let model = SessionPanelModel(); model.restores = controller.offers
+            // Everything is open: the set is still listed, nothing to restore; no second card
+            // of the same tabs beside it.
+            precondition(controller.offers.map(\.source) == [.saved] && controller.savedOffer?.nothingToRestore == true,
+                         "\(controller.offers.map(\.source))")
+            do {
+                let listed = SessionPanelModel(); listed.restores = controller.offers
+                listed.autosave = SessionPanel.autosaveNote(savedAt: 2000, error: nil,
+                    current: WorkspaceSnapshot.capture(back, operations: [:], ghosttyLaunchedAt: 200, now: 2000), saved: nil)
+                precondition(listed.shownRestores.map(\.source) == [.saved] && listed.liveAutosave == nil)
+            }
+            // Standing in for its set (saved in this Ghostty): the open tabs' card reads as
+            // the save, greyed, not autosaved.
+            let model = SessionPanelModel()
             model.autosave = SessionPanel.autosaveNote(savedAt: 2000, error: nil,
                 current: WorkspaceSnapshot.capture(back, operations: [:], ghosttyLaunchedAt: 200, now: 2000), saved: slot.current)
             precondition(model.shownRestores.isEmpty && model.liveAutosave?.saved == true && model.liveAutosave?.live == true)
@@ -1664,16 +1870,21 @@ struct WorkerTests {
                 saver.record(part)
                 precondition(RestoreOffer.missed(slot.current!.snapshot) == 0)
             }
-            // A tab the user then closes isn't offered back by that autosave.
+            // A tab the user then closes isn't offered back by that autosave; the set, kept
+            // until saved over or deleted, offers just that tab back.
             controller.refresh(open(["mobile"], claude: [c1, c2]))
-            precondition(controller.offers.isEmpty, "A tab closed afterwards stays closed")
+            precondition(controller.offers.map(\.source) == [.saved], "\(controller.offers.map(\.source))")
+            if let again = controller.offers.first {
+                let reopenable = again.snapshot.windows.flatMap(\.tabs).filter(again.canRestore).map(\.title)
+                precondition(reopenable.count == 1 && reopenable[0].contains("editor"), "\(reopenable)")
+            }
             // Reopened by hand instead, with no finished restore: still nothing to offer.
             let byHand = RestoreOffer.candidate(previous: six(launch: 100, at: 1001), record: .missing, inventory: back, folderExists: { _ in true }, now: 2000)
             precondition(byHand == nil, "Its devbox tabs are open already")
             // Some open: only the rest come back.
             let rest = RestoreOffer.candidate(previous: six(launch: 100, at: 1001), record: .missing,
                                               inventory: open(["mobile"], claude: [c1]), folderExists: { _ in true }, now: 2000)!
-            precondition(rest.plan.windows.flatMap(\.tabs).map(\.title) == ["editor on devbox", "intermission"], "\(rest.plan)")
+            precondition(rest.record.toSend.map(\.title) == ["editor on devbox", "intermission"], "\(rest.plan)")
             // The next Ghostty offers the save again, once.
             launch = Date().timeIntervalSince1970 + 60
             controller.refresh(empty)
@@ -1947,7 +2158,7 @@ struct WorkerTests {
             let controller = RestoreController(workspace: workspace, ghostty: FakeGhostty(), reservations: coordinator, launchDate: { 200 }, verifyFor: 0)
             let plainTab = Inventory(running: true, windows: [.init(id: "w", tabs: [.init(id: "p", name: "~", terminals: [.init(id: "tp", cwd: "/")])])])
             let guarded = WorkspaceSaver(store: slot)
-            guarded.replaceBlocked = { controller.refresh(plainTab); return controller.savedRestoreUnresolved }
+            guarded.replaceBlocked = { id in controller.refresh(plainTab); return controller.unresolved(.set(id)) }
             var pausedOver = false
             guarded.save(snapshot: shot(launch: 200, at: 3000), now: noon, pauseAll: { _ in pausedOver = true; return 0 }, operations: { [:] })
             precondition(!pausedOver && slot.current?.savedAt == 1000 && coordinator.reserved.contains(c1))
@@ -1961,6 +2172,481 @@ struct WorkerTests {
             precondition(slot.current?.savedAt == noon.timeIntervalSince1970)
         }
         print("PASS: Pause All keeps one slot in one click, saves before pausing, says safe to quit only when it is, and Saved workspaces tells it from the autosave")
+        // Named sets: Save All saves into the set its name gives; the same name,
+        // any case, replaces that set and keeps the old one in history; a new name makes
+        // a new set. The save made before sets had names is Workspace 1.
+        do {
+            let (workspace, sets) = try restoreSetup("named-sets")
+            try sets.replace(with: SavedWorkspace(name: "Dec 3, 9:51 PM", savedAt: 1000, snapshot: shot(launch: 100, at: 1000)), now: 1000)
+            precondition(sets.current?.displayName == "Workspace 1" && sets.suggestedName == "Workspace 1", "The old save is Workspace 1")
+            let saver = WorkspaceSaver(store: sets)
+            precondition(saver.target("workspace 1").id == SavedWorkspaceStore.firstSetID && saver.target("Workspace 1").replaces != nil)
+            precondition(SaveNameBox.outcome(saver.target("Workspace 1")).hasPrefix("Replaces Workspace 1, saved "), SaveNameBox.outcome(saver.target("Workspace 1")))
+            precondition(saver.target("before update").replaces == nil && SaveNameBox.outcome(saver.target("before update")) == "Saves a new set")
+            precondition(SaveNameBox.outcome(saver.target("  ")) == "", "No name, nothing to say; Save All is off")
+            saver.save(snapshot: other(launch: 100, at: 2000), named: "before update", now: Date(timeIntervalSince1970: 2000),
+                       pauseAll: { done in done(); return 0 }, operations: { [:] })
+            precondition(sets.sets.count == 2 && sets.current?.displayName == "before update" && sets.suggestedName == "before update")
+            let updateID = sets.current!.setID
+            precondition(updateID != SavedWorkspaceStore.firstSetID && sets.load() != .missing, "A new set beside the first")
+            saver.save(snapshot: shot(launch: 100, at: 3000), named: "Before Update", now: Date(timeIntervalSince1970: 3000),
+                       pauseAll: { done in done(); return 0 }, operations: { [:] })
+            precondition(sets.sets.count == 2 && sets.current?.setID == updateID && sets.current?.savedAt == 3000, "Same name, any case: replaced")
+            let history = (try? FileManager.default.contentsOfDirectory(atPath: sets.historyDirectory.path)) ?? []
+            precondition(history.contains { $0.hasPrefix("replaced-" + updateID) }, "\(history)")
+            // Both sets are offered, newest first, once their Ghostty has quit; the
+            // autosave of the same tabs as either isn't.
+            _ = try workspace.observe(shot(launch: 100, at: 3100)); _ = try workspace.observe(nil)
+            let controller = RestoreController(workspace: workspace, ghostty: FakeGhostty(), launchDate: { 200 }, verifyFor: 0)
+            controller.refresh(empty)
+            precondition(controller.offers.map(\.source) == [.set(updateID), .saved], "\(controller.offers.map(\.source))")
+            precondition(controller.offers.map(\.name) == ["Before Update", "Workspace 1"], "The name as last typed: \(controller.offers.map(\.name))")
+            // A stopped restore blocks saving over, and deleting, only its own set.
+            let records = RestoreRecords(directory: workspace.directory.appendingPathComponent("restores/saved"))
+            var stopped = RestoreRecord(snapshot: 1000, plan: RestorePlan.make(shot(launch: 100, at: 1000), openConversations: [], folderExists: { _ in true }), now: 2500)
+            stopped.items[0].state = .uncertain
+            try records.save(stopped)
+            controller.refresh(empty)
+            saver.replaceBlocked = { id in controller.refresh(empty); return controller.unresolved(.set(id)) }
+            precondition(controller.unresolved(.saved) != nil && controller.unresolved(.set(updateID)) == nil)
+            precondition(!controller.delete(.saved), "Workspace 1 is mid-restore: kept")
+            saver.save(snapshot: shot(launch: 300, at: 4000), named: "Workspace 1", now: Date(timeIntervalSince1970: 4000),
+                       pauseAll: { done in done(); return 0 }, operations: { [:] })
+            if case .failed(let reason) = saver.phase { precondition(reason == "Restore All stopped partway") } else { preconditionFailure("refused") }
+            precondition(controller.delete(.set(updateID)) && sets.sets.count == 1, "Another set deletes")
+            precondition(!FileManager.default.fileExists(atPath: sets.url(for: updateID).path))
+
+            // Renaming a set from its card, in place. The set keeps its file, its restore and its
+            // place; only its name changes, and Save All then offers the new name.
+            let renamedID = SavedWorkspaceStore.newID()
+            var evening = sets.sets[0]
+            evening.id = renamedID; evening.name = "Evening"; evening.named = true; evening.savedAt += 10
+            try sets.replace(with: evening, now: 5000)
+            controller.refresh(empty)
+            precondition(controller.rename(.set(renamedID), to: "  Late night ") == nil)
+            if case .found(let late) = sets.load(id: renamedID) {
+                precondition(late.displayName == "Late night" && late.snapshot == evening.snapshot && late.savedAt == evening.savedAt)
+            } else { preconditionFailure("renamed set is still there") }
+            precondition(controller.offers.first { $0.source == .set(renamedID) }?.name == "Late night", "The card shows it at once")
+            precondition(sets.suggestedName == "Late night")
+            precondition(saver.target("Late night").id == renamedID && saver.target("Evening").id != renamedID,
+                         "Save All under the new name replaces it; the old name makes a new set")
+            let renames = (try? FileManager.default.contentsOfDirectory(atPath: sets.historyDirectory.path)) ?? []
+            precondition(renames.contains { $0.hasPrefix("renamed-" + renamedID) }, "The old file is kept")
+            // Another set's name, in any case or spacing, is refused and changes nothing.
+            precondition(controller.rename(.set(renamedID), to: " workspace 1") == "Name already used")
+            if case .found(let same) = sets.load(id: renamedID) { precondition(same.displayName == "Late night") }
+            // Blank or the same name is no change; a change of case only is a rename.
+            precondition(controller.rename(.set(renamedID), to: "   ") == nil && controller.rename(.set(renamedID), to: "Late night") == nil)
+            precondition(controller.rename(.set(renamedID), to: "late night") == nil)
+            if case .found(let lower) = sets.load(id: renamedID) { precondition(lower.displayName == "late night") }
+            // Not while its restore has stopped partway (Workspace 1's, above); nor the autosave.
+            precondition(controller.rename(.saved, to: "Morning") == "Restore All stopped partway")
+            if case .found(let first) = sets.load(id: SavedWorkspaceStore.firstSetID) { precondition(first.displayName == "Workspace 1") }
+            precondition(controller.rename(.autosaved, to: "Morning") == nil && sets.set(named: "Morning") == nil)
+            // A failed write says so and changes nothing.
+            let historyPath = sets.historyDirectory
+            let keptHistory = historyPath.deletingLastPathComponent().appendingPathComponent("history-aside")
+            try FileManager.default.moveItem(at: historyPath, to: keptHistory)
+            try Data().write(to: historyPath)
+            precondition(controller.rename(.set(renamedID), to: "Blocked") == "Couldn't rename this set")
+            if case .found(let kept) = sets.load(id: renamedID) { precondition(kept.displayName == "late night") }
+            try FileManager.default.removeItem(at: historyPath)
+            try FileManager.default.moveItem(at: keptHistory, to: historyPath)
+
+            // On the card, Return and clicking away commit the same way: a refusal of any
+            // kind stays shown with the draft as typed; Esc lets it go
+            // (clicking away once dropped "Name already used").
+            for refusal in ["Name already used", "Couldn't rename this set"] {
+                var edit = NameEdit()
+                edit.begin("Workspace 2")
+                edit.draft = "Workspace 1"
+                edit.commit { _ in refusal }   // focus lost, or Return: one path
+                precondition(edit == NameEdit(editing: true, draft: "Workspace 1", problem: refusal), "\(edit)")
+                edit.commit { _ in refusal }   // clicked in and away again: still shown
+                precondition(edit.editing && edit.problem == refusal)
+                edit.draft = "Workspace 3"; edit.typed()
+                precondition(edit.problem == nil && edit.editing, "Typing clears the old reason")
+                var asked: String?
+                edit.commit { asked = $0; return nil }
+                precondition(asked == "Workspace 3" && edit == NameEdit(), "A good name closes the field")
+            }
+            var escaped = NameEdit()
+            escaped.begin("Workspace 2"); escaped.draft = "Workspace 1"
+            escaped.commit { _ in "Name already used" }
+            escaped.cancel()
+            var called = false
+            escaped.commit { _ in called = true; return nil }  // the focus loss Esc causes
+            precondition(escaped == NameEdit() && !called, "Esc renames nothing")
+            var idle = NameEdit()
+            idle.commit { _ in called = true; return nil }
+            precondition(!called, "No edit open, nothing renamed")
+
+            // A set no longer on disk says so.
+            try sets.delete(id: renamedID, now: 5100)
+            precondition(controller.rename(.set(renamedID), to: "Gone") == "This set is no longer saved")
+        }
+        print("PASS: Save All names its set: the same name replaces it, a new name adds one, Workspace 1 is the old save, a stuck restore holds only its own set, and a set renames in place")
+        // Each set owns its restore : two sets saved within the
+        // same second, or at the very same moment, never share progress; dismissing one
+        // leaves the other's recovery; a record from an older save of a set isn't its.
+        for (alphaAt, betaAt) in [(1000.1, 1000.2), (1000.1, 1000.1)] {
+            let (workspace, sets) = try restoreSetup("own-records-\(betaAt)")
+            func one(_ id: String, at time: TimeInterval) -> WorkspaceSnapshot {
+                WorkspaceSnapshot(ghosttyLaunchedAt: 100, capturedAt: time, windows: [.init(tabs: [
+                    .init(title: id, cwd: "/", provider: .claude, conversation: .init(provider: .claude, id: id, cwd: "/", paused: true))])])
+            }
+            let saver = WorkspaceSaver(store: sets)
+            saver.save(snapshot: one("conv-A", at: alphaAt), named: "Alpha", now: Date(timeIntervalSince1970: 1001),
+                       pauseAll: { done in done(); return 0 }, operations: { [:] })
+            saver.save(snapshot: one("conv-B", at: betaAt), named: "Beta", now: Date(timeIntervalSince1970: 1002),
+                       pauseAll: { done in done(); return 0 }, operations: { [:] })
+            let alphaID = sets.set(named: "Alpha")!.setID, betaID = sets.set(named: "Beta")!.setID
+            let alphaRecords = RestoreRecords(directory: workspace.directory.appendingPathComponent("restores/sets/" + alphaID))
+            var stopped = RestoreRecord(snapshot: alphaAt, plan: RestorePlan.make(one("conv-A", at: alphaAt), openConversations: [], folderExists: { _ in true }), now: 2000)
+            stopped.items[0].state = .uncertain
+            try alphaRecords.save(stopped)
+            let coordinator = PauseCoordinator(directory: base.appendingPathComponent("own-records-pause-\(betaAt)"))
+            let controller = RestoreController(workspace: workspace, ghostty: FakeGhostty(), reservations: coordinator, launchDate: { 200 }, verifyFor: 0)
+            controller.refresh(empty)
+            let alpha = controller.offers.first { $0.source == .set(alphaID) }, beta = controller.offers.first { $0.source == .set(betaID) }
+            precondition(alpha?.stopped == true && beta?.stopped == false, "Only Alpha's restore stopped")
+            precondition(beta?.record.plan.windows.flatMap(\.tabs).compactMap { $0.conversation?.id } == ["conv-B"], "Beta's plan is Beta's")
+            precondition(coordinator.reserved.contains("conv-A") && !coordinator.reserved.contains("conv-B"))
+            controller.dismiss(.set(betaID))
+            controller.refresh(empty)
+            precondition(controller.offers.first { $0.source == .set(alphaID) }?.stopped == true, "Dismissing Beta leaves Alpha's recovery")
+            precondition(controller.unresolved(.set(alphaID)) != nil && controller.unresolved(.set(betaID)) == nil)
+        }
+        // A record left by an earlier save of the same set, in the same second, isn't
+        // this save's.
+        do {
+            let records = RestoreRecords(directory: base.appendingPathComponent("older-generation"))
+            let snap = WorkspaceSnapshot(ghosttyLaunchedAt: 100, capturedAt: 5000.2, windows: [.init(tabs: [.init(title: "~", cwd: "/")])])
+            try records.save(RestoreRecord(snapshot: 5000.2, plan: RestorePlan.make(snap, openConversations: [], folderExists: { _ in true }), now: 6000))
+            precondition(records.load(5000.4) == .missing && records.load(5000.2) != .missing)
+        }
+        // Sets saved in this Ghostty run stay offered once their tabs are gone, even
+        // with another window still open.
+        do {
+            let (workspace, sets) = try restoreSetup("same-launch-changed")
+            let saver = WorkspaceSaver(store: sets)
+            for (name, time) in [("Alpha", 1000.0), ("Beta", 1100.0)] {
+                saver.save(snapshot: shot(launch: 100, at: time), named: name, now: Date(timeIntervalSince1970: time + 1),
+                           pauseAll: { done in done(); return 0 }, operations: { [:] })
+            }
+            _ = try workspace.observe(WorkspaceSnapshot(ghosttyLaunchedAt: 100, capturedAt: 1200, windows: [.init(tabs: [.init(title: "~", cwd: "/")])]))
+            let shell = Inventory(running: true, windows: [.init(id: "w", tabs: [.init(id: "s", name: "~", terminals: [.init(id: "ts", cwd: "/")])])])
+            let controller = RestoreController(workspace: workspace, ghostty: FakeGhostty(), launchDate: { 100 }, verifyFor: 0)
+            controller.refresh(shell)
+            precondition(controller.offers.filter(\.source.isSaved).count == 2, "\(controller.offers.map(\.source))")
+        }
+        // A reported bug: Workspace 2 saved over the same five open tabs as Workspace 1,
+        // and Workspace 1 vanished; fixed by hiding only one, Workspace 2 then showed nowhere.
+        // The rule now: every set is on screen exactly once, on its own card, and the open
+        // tabs' card never shows tabs a listed set holds. Checked across the situations it
+        // passes through: tabs open in this Ghostty or an earlier one, some closed, a set
+        // restored, a Restore All dismissed, a set being saved.
+        do {
+            let tabs = Inventory(running: true, windows: [.init(id: "w", tabs: [
+                .init(id: "a", name: "mobile", terminals: [.init(id: "ta", cwd: "/", provider: .claude, sessionID: c1)]),
+                .init(id: "b", name: "billing", terminals: [.init(id: "tb", cwd: "/", provider: .claude, sessionID: c2)]),
+                .init(id: "c", name: "~/code", terminals: [.init(id: "tc", cwd: "/")])])])
+            let someClosed = Inventory(running: true, windows: [.init(id: "w", tabs: [
+                .init(id: "a", name: "mobile", terminals: [.init(id: "ta", cwd: "/", provider: .claude, sessionID: c1)])])])
+            for (label, launch, inventory, dismiss, saving) in [
+                ("same-run", 100.0, tabs, false, false), ("earlier-run", 900.0, tabs, false, false),
+                ("some-closed", 100.0, someClosed, false, false), ("dismissed", 100.0, someClosed, true, false),
+                ("saving", 100.0, tabs, false, true)] {
+                let (workspace, sets) = try restoreSetup("every-set-once-" + label)
+                let saver = WorkspaceSaver(store: sets)
+                for (name, time) in [("Workspace 1", 1000.0), ("Workspace 2", 1100.0)] {
+                    saver.save(snapshot: shot(launch: 100, at: time), named: name, now: Date(timeIntervalSince1970: time + 1),
+                               pauseAll: { done in done(); return 0 }, operations: { [:] })
+                }
+                if saving {
+                    saver.save(snapshot: shot(launch: 100, at: 1150), named: "Workspace 3", now: Date(timeIntervalSince1970: 1151),
+                               pauseAll: { _ in 3 }, operations: { [:] })
+                }
+                _ = try workspace.observe(WorkspaceSnapshot.capture(inventory, operations: [:], ghosttyLaunchedAt: launch, now: 1200))
+                let controller = RestoreController(workspace: workspace, ghostty: FakeGhostty(), launchDate: { launch }, verifyFor: 0)
+                controller.refresh(inventory)
+                if dismiss, let one = sets.set(named: "Workspace 1") {
+                    let records = RestoreRecords(directory: workspace.directory.appendingPathComponent(one.setID == SavedWorkspaceStore.firstSetID ? "restores/saved" : "restores/sets/" + one.setID))
+                    var stopped = RestoreRecord(snapshot: one.snapshot.capturedAt, plan: RestorePlan.make(one.snapshot, openConversations: [], folderExists: { _ in true }), now: 1300)
+                    stopped.items[1].state = .uncertain
+                    try records.save(stopped)
+                    controller.refresh(inventory)
+                    controller.dismiss(.set(one.setID))
+                    controller.refresh(inventory)
+                }
+                let model = SessionPanelModel()
+                model.update(inventory, operations: [:], reset: true)
+                model.restores = controller.offers
+                model.autosave = SessionPanel.autosaveNote(savedAt: 1200, error: nil, current: workspace.current, saving: saving)
+                let shown = model.shownRestores.map(\.source)
+                for set in sets.sets {
+                    precondition(shown.filter { $0 == .set(set.setID) }.count == 1, "\(label): \(set.displayName) shown once: \(shown)")
+                }
+                if let live = model.liveRow(restorable: false), let open = live.snapshot {
+                    precondition(!sets.sets.contains { $0.snapshot.sameTabs(as: open) }, "\(label): no second card for a set's tabs")
+                }
+            }
+        }
+        // While the autosave can't write, its last record may be of tabs since closed:
+        // no set is hidden on its word.
+        do {
+            let (workspace, sets) = try restoreSetup("stale-autosave")
+            let saver = WorkspaceSaver(store: sets)
+            saver.save(snapshot: shot(launch: 100, at: 1000), named: "Alpha", now: Date(timeIntervalSince1970: 1001),
+                       pauseAll: { done in done(); return 0 }, operations: { [:] })
+            _ = try workspace.observe(shot(launch: 100, at: 1002))
+            let current = workspace.directory.appendingPathComponent("current.json")
+            try FileManager.default.moveItem(at: current, to: workspace.directory.appendingPathComponent("current-aside.json"))
+            try FileManager.default.createDirectory(at: current, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: current.appendingPathComponent("blocker"), withIntermediateDirectories: true)
+            let failed = (try? workspace.observe(WorkspaceSnapshot(ghosttyLaunchedAt: 100, capturedAt: 1100, windows: [.init(tabs: [.init(title: "~", cwd: "/")])]))) == nil
+            precondition(failed && workspace.savingFailed && workspace.current.map { $0.sameTabs(as: shot(launch: 100, at: 0)) } == true,
+                         "The write failed and the record still holds Alpha's tabs")
+            let shell = Inventory(running: true, windows: [.init(id: "w", tabs: [.init(id: "s", name: "~", terminals: [.init(id: "ts", cwd: "/")])])])
+            let controller = RestoreController(workspace: workspace, ghostty: FakeGhostty(), launchDate: { 100 }, verifyFor: 0)
+            controller.refresh(shell)
+            precondition(controller.offers.contains { $0.name == "Alpha" }, "Alpha is offered: \(controller.offers.map(\.name))")
+        }
+        print("PASS: each set owns its restore, apart from any other saved in the same second, and stays offered once its tabs close in the same run, or while the autosave can't write")
+        // One saved tab's own Restore: only a tab with a session that isn't open;
+        // it goes through the set's own record, so the set can be deleted once nothing is
+        // unconfirmed; a new Ghostty run starts the set's restore afresh. A set's time is
+        // when Save All finished with it, and while it runs its card says so.
+        do {
+            let (workspace, sets) = try restoreSetup("one-tab")
+            let saver = WorkspaceSaver(store: sets)
+            var finishSave: (@MainActor () -> Void)?
+            saver.save(snapshot: shot(launch: 100, at: 1000), named: "Alpha", now: Date(timeIntervalSince1970: 1000),
+                       pauseAll: { done in finishSave = done; return 2 }, operations: { [:] })
+            let alphaID = sets.set(named: "Alpha")!.setID
+            let pause = PauseCoordinator(directory: base.appendingPathComponent("one-tab-pause"))
+            precondition(SavingStatus<EmptyView>.text(saver: saver, pause: pause, source: .set(alphaID)) == "Saving 2 of 2…")
+            precondition(SavingStatus<EmptyView>.text(saver: saver, pause: pause, source: nil) == "Saving 2 of 2…", "The open tabs' card")
+            precondition(SavingStatus<EmptyView>.text(saver: saver, pause: pause, source: .set("other")) == nil)
+            precondition(SavingStatus<EmptyView>.text(saver: saver, pause: pause, source: .autosaved) == nil)
+            precondition(sets.set(named: "Alpha")!.finishedAt == nil, "Not finished yet: no finish time")
+            let before = Date().timeIntervalSince1970
+            finishSave?()
+            let alpha = sets.set(named: "Alpha")!
+            precondition((alpha.finishedAt ?? 0) >= before && alpha.shownAt == alpha.finishedAt, "Its time is when it finished")
+            precondition(SavingStatus<EmptyView>.text(saver: saver, pause: pause, source: .set(alphaID)) == nil)
+            let ghost = FakeGhostty()
+            let controller = RestoreController(workspace: workspace, ghostty: ghost, launchDate: { 200 }, verifyFor: 0)
+            // billing is open again already.
+            let billingOpen = Inventory(running: true, windows: [.init(id: "w", tabs: [.init(id: "b", name: "billing", terminals: [
+                .init(id: "tb", cwd: "/", provider: .claude, sessionID: c2)])])])
+            controller.refresh(billingOpen)
+            guard let offer = controller.offers.first(where: { $0.source == .set(alphaID) }) else { preconditionFailure("Alpha offered") }
+            precondition(offer.finishedAt == alpha.finishedAt && offer.saidWhen == RestoreOffer.day(alpha.finishedAt!))
+            let tabs = offer.snapshot.windows[0].tabs
+            precondition(offer.isOpen(tabs[1]) && !offer.canRestore(tabs[1]), "billing is open: its Restore is off")
+            precondition(offer.canRestore(tabs[0]) && offer.item(for: tabs[2]) == nil, "mobile can; a plain shell has no Restore of its own")
+            controller.restore(offer.source, item: offer.item(for: tabs[0])!)
+            precondition(controller.offers.first { $0.source == .set(alphaID) }?.restoringItem != nil)
+            for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(ghost.calls.count == 1 && ghost.calls[0].contains(c1), "\(ghost.calls)")
+            controller.refresh(billingOpen)
+            guard let after = controller.offers.first(where: { $0.source == .set(alphaID) }) else { preconditionFailure("still offered") }
+            precondition(after.restoringItem == nil && after.settled && controller.unresolved(after.source) == nil, "Nothing unconfirmed")
+            precondition(after.record.items.filter { $0.state == .pending }.count == 1, "The shell waits for Restore All")
+            // Quit and opened again: the tab it opened went with that Ghostty.
+            let relaunched = Date().timeIntervalSince1970 + 10
+            let later = RestoreController(workspace: workspace, ghostty: FakeGhostty(), launchDate: { relaunched }, verifyFor: 0)
+            later.refresh(empty)
+            guard let fresh = later.offers.first(where: { $0.source == .set(alphaID) }) else { preconditionFailure("offered again") }
+            precondition(fresh.record.items.allSatisfy { $0.state == .pending } && fresh.canRestore(tabs[0]), "\(fresh.record.items)")
+            precondition(controller.delete(.set(alphaID)), "Deletes once nothing is unconfirmed")
+        }
+        print("PASS: one saved tab restores on its own, never one that's open; the set's time is when it finished, and its card says Saving meanwhile")
+        // Review findings, kept as tests. (1) A saved tab whose session was open
+        // when the set was first restored still comes back once that tab closes, on its
+        // own or with Restore All, local or remote, after Intermission restarts too; and
+        // after the whole set was restored. (2) A stop with an unconfirmed send, of any
+        // kind of tab, keeps its recovery in a later Ghostty run.
+        do {
+            let hop = RemoteJoin(command: "/Users/a/.local/bin/hop editor", host: "devbox")
+            let snap = WorkspaceSnapshot(ghosttyLaunchedAt: 100, capturedAt: 1000, windows: [.init(tabs: [
+                .init(title: "mobile", cwd: "/", provider: .claude, conversation: .init(provider: .claude, id: c1, cwd: "/", paused: true)),
+                .init(title: "billing", cwd: "/", provider: .claude, conversation: .init(provider: .claude, id: c2, cwd: "/", paused: true)),
+                .init(title: "editor on devbox", cwd: "/", rejoin: hop, detached: true),
+                .init(title: "~/code", cwd: "/")])])
+            let (workspace, sets) = try restoreSetup("closed-later")
+            let saver = WorkspaceSaver(store: sets)
+            saver.save(snapshot: snap, named: "Alpha", now: Date(timeIntervalSince1970: 1001), pauseAll: { done in done(); return 0 }, operations: { [:] })
+            let source = RestoreSource.set(sets.set(named: "Alpha")!.setID)
+            func inventory(claude: [String], joins: [RemoteJoin]) -> Inventory {
+                Inventory(running: true, windows: [.init(id: "w", tabs:
+                    claude.map { .init(id: $0, name: $0, terminals: [.init(id: "t-" + $0, cwd: "/", provider: .claude, sessionID: $0)]) } +
+                    joins.map { .init(id: $0.command, name: "editor", terminals: [.init(id: "t-" + $0.command, cwd: "/", remote: $0)]) })])
+            }
+            let ghost = FakeGhostty()
+            // billing and the editor join are open; mobile is restored on its own.
+            ghost.live = ["t-b": c2]; ghost.joins = ["t-e": hop.command]
+            let launch = Date().timeIntervalSince1970 - 100
+            var controller = RestoreController(workspace: workspace, ghostty: ghost, launchDate: { launch }, verifyFor: 0)
+            let bothOpen = inventory(claude: [c2], joins: [hop])
+            controller.refresh(bothOpen)
+            var offer = controller.offers.first { $0.source == source }!
+            let tabs = offer.snapshot.windows[0].tabs
+            precondition(!offer.canRestore(tabs[1]) && !offer.canRestore(tabs[2]), "Open: off")
+            controller.restore(source, item: offer.item(for: tabs[0])!)
+            for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(ghost.calls.count == 1 && ghost.typed[0]?.contains(c1) == true)
+            // billing and the editor are closed now; Intermission restarts meanwhile.
+            ghost.live = ["t1": c1]; ghost.joins = [:]
+            controller = RestoreController(workspace: workspace, ghostty: ghost, launchDate: { launch }, verifyFor: 0)
+            controller.refresh(inventory(claude: [c1], joins: []))
+            offer = controller.offers.first { $0.source == source }!
+            precondition(offer.canRestore(tabs[1]) && offer.canRestore(tabs[2]) && !offer.canRestore(tabs[0]), "Closed since: they can come back")
+            controller.restore(source, item: offer.item(for: tabs[2])!)
+            for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(ghost.calls.count == 2 && ghost.typed[1] == hop.command, "\(ghost.calls)")
+            ghost.joins = ["t2": hop.command]
+            // Restore All brings billing and the shell, never mobile or the editor again.
+            controller.refresh(inventory(claude: [c1], joins: [hop]))
+            controller.restore(source)
+            for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(ghost.calls.count == 4 && ghost.typed[2]?.contains(c2) == true && ghost.typed[3] == nil && ghost.calls[3].contains("~/code"), "\(ghost.calls)")
+            precondition(ghost.typed.filter { $0?.contains(c1) == true }.count == 1 && ghost.typed.filter { $0 == hop.command }.count == 1)
+            // All restored; then mobile closes: the set offers it back alone.
+            ghost.live = ["t1": c1, "t3": c2]
+            controller.refresh(inventory(claude: [c1, c2], joins: [hop]))
+            precondition(controller.offers.first { $0.source == source }?.nothingToRestore == true, "All open: listed, nothing to restore")
+            ghost.live = ["t3": c2]
+            controller.refresh(inventory(claude: [c2], joins: [hop]))
+            guard let back = controller.offers.first(where: { $0.source == source }) else { preconditionFailure("offered once mobile closed") }
+            precondition(back.snapshot.windows[0].tabs.filter(back.canRestore).map(\.title) == ["mobile"])
+            controller.restore(source)
+            for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(ghost.calls.count == 5 && ghost.typed[4]?.contains(c1) == true, "Only mobile, not the shell again: \(ghost.calls)")
+        }
+        for (kind, state) in [("remote", RestoreRecord.State.requested), ("remote", .uncertain), ("plain", .requested), ("plain", .uncertain),
+                              ("local", .requested), ("local", .uncertain)] {
+            let (workspace, sets) = try restoreSetup("stopped-\(kind)-\(state)")
+            let tab: WorkspaceSnapshot.Tab = kind == "remote" ? .init(title: "editor on devbox", cwd: "/", rejoin: RemoteJoin(command: "/Users/a/.local/bin/hop editor", host: "devbox"), detached: true)
+                : kind == "plain" ? .init(title: "~/code", cwd: "/")
+                : .init(title: "mobile", cwd: "/", provider: .claude, conversation: .init(provider: .claude, id: c1, cwd: "/", paused: true))
+            let snap = WorkspaceSnapshot(ghosttyLaunchedAt: 100, capturedAt: 1000, windows: [.init(tabs: [tab])])
+            let saver = WorkspaceSaver(store: sets)
+            saver.save(snapshot: snap, named: "Alpha", now: Date(timeIntervalSince1970: 1001), pauseAll: { done in done(); return 0 }, operations: { [:] })
+            let id = sets.set(named: "Alpha")!.setID
+            let records = RestoreRecords(directory: workspace.directory.appendingPathComponent("restores/sets/" + id))
+            var stuck = RestoreRecord(snapshot: 1000, plan: RestorePlan.make(snap, openConversations: [], folderExists: { _ in true }), now: 2000)
+            stuck.items[0].state = state
+            try records.save(stuck)
+            let controller = RestoreController(workspace: workspace, ghostty: FakeGhostty(), launchDate: { Date().timeIntervalSince1970 + 10 }, verifyFor: 0)
+            controller.refresh(empty)
+            let offer = controller.offers.first { $0.source == .set(id) }
+            precondition(offer?.stopped == true && offer?.canContinue == true && controller.unresolved(.set(id)) != nil, "\(kind) \(state): recovery kept")
+            precondition(!controller.delete(.set(id)) && !(offer?.settled ?? true))
+        }
+        // Asked again, an item forgets the tab it opened before: a session running in that
+        // very tab again, reconnected or restarted before the click, isn't opened twice
+        // Remote and local, on its own and with Restore All.
+        for (kind, all) in [("remote", false), ("remote", true), ("local", false), ("local", true)] {
+            let hop = RemoteJoin(command: "/Users/a/.local/bin/hop editor", host: "devbox")
+            let first: WorkspaceSnapshot.Tab = kind == "remote" ? .init(title: "editor on devbox", cwd: "/", rejoin: hop, detached: true)
+                : .init(title: "mobile", cwd: "/", provider: .claude, conversation: .init(provider: .claude, id: c1, cwd: "/", paused: true))
+            let snap = WorkspaceSnapshot(ghosttyLaunchedAt: 100, capturedAt: 1000, windows: [.init(tabs: [first, .init(title: "~/code", cwd: "/")])])
+            let (workspace, sets) = try restoreSetup("again-\(kind)-\(all)")
+            let saver = WorkspaceSaver(store: sets)
+            saver.save(snapshot: snap, named: "Alpha", now: Date(timeIntervalSince1970: 1001), pauseAll: { done in done(); return 0 }, operations: { [:] })
+            let source = RestoreSource.set(sets.set(named: "Alpha")!.setID)
+            let ghost = FakeGhostty()
+            let launch = Date().timeIntervalSince1970 - 100
+            let controller = RestoreController(workspace: workspace, ghostty: ghost, launchDate: { launch }, verifyFor: 0)
+            controller.refresh(empty)
+            var offer = controller.offers.first { $0.source == source }!
+            let item = offer.item(for: snap.windows[0].tabs[0])!
+            controller.restore(source, item: item)
+            for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(ghost.calls.count == 1, "\(ghost.calls)")
+            // Running in t1 now, as Ghostty would show it.
+            if kind == "remote" { ghost.joins = ["t1": hop.command] }
+            let running = Inventory(running: true, windows: [.init(id: "w1", tabs: [.init(id: "t1", name: "x", terminals: [
+                kind == "remote" ? .init(id: "t1", cwd: "/", remote: hop) : .init(id: "t1", cwd: "/", provider: .claude, sessionID: c1)])])])
+            if all {
+                // The shell too, so Restore All has only the first tab to ask again.
+                controller.refresh(running)
+                controller.restore(source)
+                for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
+                precondition(ghost.calls.count == 2, "\(ghost.calls)")
+            }
+            // Its session ends, so the tab is offered again...
+            ghost.live = [:]; ghost.joins = [:]
+            controller.refresh(empty)
+            offer = controller.offers.first { $0.source == source }!
+            precondition(offer.canRestore(snap.windows[0].tabs[0]), "\(kind): offered again")
+            // ...then comes back in its own tab before the click.
+            if kind == "remote" { ghost.joins = ["t1": hop.command] } else { ghost.live = ["t1": c1] }
+            let before = ghost.calls.count
+            if all { controller.restore(source) } else { controller.restore(source, item: item) }
+            for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(ghost.calls.count == before, "\(kind) \(all ? "Restore All" : "own Restore"): not opened twice: \(ghost.calls)")
+        }
+        // A set's card lasts through the end of its own action, with no refresh in between:
+        // after Restore All finishes, after Continue to the end, after Dismiss.
+        // Dismissed, it says nothing of Continue, and no Restore of any kind
+        // is offered on it, in place included.
+        do {
+            let (workspace, sets) = try restoreSetup("card-lasts")
+            let saver = WorkspaceSaver(store: sets)
+            saver.save(snapshot: shot(launch: 100, at: 1000), named: "Alpha", now: Date(timeIntervalSince1970: 1001), pauseAll: { done in done(); return 0 }, operations: { [:] })
+            let source = RestoreSource.set(sets.set(named: "Alpha")!.setID)
+            let ghost = FakeGhostty()
+            let controller = RestoreController(workspace: workspace, ghostty: ghost, launchDate: { Date().timeIntervalSince1970 - 100 }, verifyFor: 0)
+            var published: [[RestoreSource]] = []
+            controller.onChange = { published.append(controller.offers.map(\.source)) }
+            controller.refresh(empty)
+            controller.restore(source)
+            for _ in 0..<200 where controller.running { try await Task.sleep(nanoseconds: 10_000_000) }
+            precondition(controller.offers.first { $0.source == source }?.nothingToRestore == true, "Listed right after Restore All")
+            precondition(published.allSatisfy { $0.contains(source) }, "Never published without it: \(published)")
+            // A stop, then Continue to the end.
+            let records = RestoreRecords(directory: workspace.directory.appendingPathComponent("restores/sets/" + source.id))
+            var stopped = RestoreRecord(snapshot: sets.set(named: "Alpha")!.snapshot.capturedAt,
+                plan: RestorePlan.make(shot(launch: 100, at: 1000), openConversations: [], folderExists: { _ in true }), now: Date().timeIntervalSince1970)
+            for index in stopped.items.indices { stopped.items[index].state = .created }
+            stopped.items[1].state = .uncertain
+            try records.save(stopped)
+            controller.refresh(empty)
+            precondition(controller.offers.first { $0.source == source }?.canContinue == true)
+            controller.continueAfterStop(source)
+            precondition(controller.offers.first { $0.source == source }?.nothingToRestore == true, "Listed right after Continue")
+            // A stop, then Dismiss.
+            try records.save(stopped)
+            controller.refresh(empty)
+            controller.dismiss(source)
+            guard let cleared = controller.offers.first(where: { $0.source == source }) else { preconditionFailure("Listed right after Dismiss") }
+            precondition(cleared.message == nil && !cleared.canContinue && !cleared.stopped && cleared.nothingToRestore)
+            precondition(!cleared.snapshot.windows[0].tabs.contains(where: cleared.canRestore), "No per-tab Restore once dismissed")
+            controller.refresh(empty)
+            precondition(controller.offers.first { $0.source == source }?.message == nil
+                && controller.offers.first { $0.source == source }?.record.dismissed == true, "Nor after a refresh: still the dismissed record")
+            // The in-place Restore All: offered for a set of the open tabs saved in place,
+            // never once its restore is dismissed.
+            let (shells, operations) = savedWorkspaceFixture(plainTab: false)
+            let pause = PauseCoordinator(directory: base.appendingPathComponent("card-lasts-pause"))
+            for operation in operations.values { pause.receive(operation) }
+            let open = WorkspaceSnapshot.capture(shells, operations: operations, ghosttyLaunchedAt: 100, now: 3000)!
+            let model = SessionPanelModel(); model.update(shells, operations: operations, reset: true)
+            model.autosave = SessionPanel.autosaveNote(savedAt: 3000, error: nil, current: open)
+            let panel = SessionPanel(store: SessionStore(preview: shells), pause: pause,
+                settings: SettingsStore(url: base.appendingPathComponent("card-lasts-settings.json")), model: model, open: { _ in })
+            var inPlace = RestoreOffer(snapshot: open, record: RestoreRecord(snapshot: open.capturedAt,
+                plan: RestorePlan.make(open, openConversations: Set(open.conversations.map(\.id)), folderExists: { _ in true }), now: 0), source: .set("x"))
+            inPlace.nothingToRestore = true
+            precondition(panel.inPlace(inPlace) != nil, "Saved in place: its card restores them there")
+            inPlace.record.dismissed = true
+            precondition(panel.inPlace(inPlace) == nil, "Dismissed: no Restore, in place or not")
+        }
+        print("PASS: a saved tab open when its set was first restored comes back once it closes, on its own or with Restore All, after a restart too; a stop of any kind of tab keeps its recovery")
     }
 
     static func main() async throws {
@@ -1976,6 +2662,7 @@ struct WorkerTests {
         }
         _ = NSApplication.shared
         try workspaceTests()
+        try await recapTests()
         try await restoreTests()
         try await saveWorkspaceTests()
         precondition(SessionStatus.resolve(liveProvider: .codex, phase: nil) == .running)
@@ -2000,28 +2687,44 @@ struct WorkerTests {
             precondition(SessionPanelRow.displayName(session, operation: nil) == item.2, "Displayed \(item.0)")
         }
         print("PASS: Claude’s title activity mark is not shown as part of a session name")
-        // Clicking the menu-bar icon while the menu is open closes it. A click on the
-        // icon is left to the icon, so the outside-click watcher doesn't close the menu
-        // for the icon's own click to reopen it.
-        let icon = NSRect(x: 1200, y: 1080, width: 24, height: 24)
-        precondition(!SessionPanelController.clickDismisses(at: NSPoint(x: 1212, y: 1092), icon: icon, inPanel: false, pinned: false))
-        precondition(!SessionPanelController.clickDismisses(at: NSPoint(x: 1201, y: 1103), icon: icon, inPanel: false, pinned: false))
-        precondition(SessionPanelController.clickDismisses(at: NSPoint(x: 400, y: 500), icon: icon, inPanel: false, pinned: false))
-        precondition(!SessionPanelController.clickDismisses(at: NSPoint(x: 400, y: 500), icon: icon, inPanel: true, pinned: false))
-        precondition(!SessionPanelController.clickDismisses(at: NSPoint(x: 400, y: 500), icon: icon, inPanel: false, pinned: true))
-        print("PASS: clicking the menu-bar icon closes the open menu instead of reopening it")
-        // Settings… (the footer button and the app menu both come here) leaves a pinned
-        // menu open; unpinned, it closes.
+        // The menu-bar icon and the shortcut close the window only when it's in front of
+        // you; open behind another app, or closed, they bring it forward.
+        precondition(SessionPanelController.toggle(open: true, inFront: true) == .close)
+        precondition(SessionPanelController.toggle(open: true, inFront: false) == .show)
+        precondition(SessionPanelController.toggle(open: false, inFront: false) == .show)
+        print("PASS: the icon closes the window in front of you and brings it forward otherwise")
+        // The window ends where the list does, top edge kept, up to the screen's height.
         do {
-            let settingsStore = SettingsStore(url: FileManager.default.temporaryDirectory.appendingPathComponent("pin-" + UUID().uuidString + ".json"))
-            let controller = SessionPanelController(store: SessionStore(), pause: PauseCoordinator(directory:
-                FileManager.default.temporaryDirectory.appendingPathComponent("pin-" + UUID().uuidString)), settings: settingsStore)
-            controller.model.pinned = true
-            precondition(controller.closeForSettings() == false && controller.model.pinned, "Pinned: the menu stays open for Settings")
-            controller.model.pinned = false
-            precondition(controller.closeForSettings() == true, "Unpinned: it closes")
+            let visible = NSRect(x: 0, y: 0, width: 1512, height: 944)
+            let frame = NSRect(x: 300, y: 100, width: 760, height: 700)
+            let fitted = SessionPanelController.fittedFrame(frame, listHeight: 500, chrome: 52, visible: visible)
+            precondition(fitted.height == 552 && fitted.maxY == frame.maxY && fitted.width == 760, "\(fitted)")
+            let tall = SessionPanelController.fittedFrame(frame, listHeight: 1500, chrome: 52, visible: visible)
+            precondition(tall.height == 944 && tall.minY == 0, "Capped at the screen, kept on it: \(tall)")
+            let tiny = SessionPanelController.fittedFrame(frame, listHeight: 40, chrome: 52, visible: visible)
+            precondition(tiny.height == 200, "Never smaller than 200")
         }
-        print("PASS: opening Settings leaves a pinned menu open and closes an unpinned one")
+        print("PASS: the window's height follows the list, up to the screen's")
+        // The menu bar's Restart All and Save All (⌘S) act only while the window is on
+        // screen: with it closed, the list behind them isn't current.
+        do {
+            let controller = SessionPanelController(store: SessionStore(preview: Inventory(running: true, windows: [GhosttyWindow(id: "w", tabs: realisticTabs(NSHomeDirectory()))])),
+                pause: PauseCoordinator(directory: FileManager.default.temporaryDirectory.appendingPathComponent("menu-" + UUID().uuidString)),
+                settings: SettingsStore(url: FileManager.default.temporaryDirectory.appendingPathComponent("menu-" + UUID().uuidString + ".json")))
+            precondition(!controller.canSaveAll && !controller.canRestartAll, "Window closed: both off")
+        }
+        print("PASS: the menu bar's Restart All and Save All are off while the window is closed")
+        // Recording a shortcut takes only keys typed in Settings: one typed in another
+        // window (⌘1 or ⌘W in the Intermission window) goes to that window untouched.
+        let commandW = NSEvent.ModifierFlags.command
+        precondition(ShortcutRecorder.step(inRecorderWindow: false, keyCode: UInt16(kVK_ANSI_W), flags: commandW, characters: "w") == .passThrough)
+        precondition(ShortcutRecorder.step(inRecorderWindow: false, keyCode: UInt16(kVK_DownArrow), flags: [], characters: nil) == .passThrough)
+        precondition(ShortcutRecorder.step(inRecorderWindow: true, keyCode: UInt16(kVK_Escape), flags: [], characters: nil) == .cancel)
+        precondition(ShortcutRecorder.step(inRecorderWindow: true, keyCode: UInt16(kVK_DownArrow), flags: [], characters: nil) == .beep)
+        if case .record(let shortcut) = ShortcutRecorder.step(inRecorderWindow: true, keyCode: UInt16(kVK_ANSI_I), flags: [.command, .shift], characters: "i") {
+            precondition(shortcut == .standard)
+        } else { preconditionFailure("⇧⌘I in Settings is recorded") }
+        print("PASS: recording a shortcut ignores keys typed in another window")
         // Disconnecting must leave no mouse-reporting characters behind. The host is
         // asked to detach the tab's own tmux client first (it turns the modes off
         // itself); only when that fails is the join ended here, and then the tab's modes
@@ -2154,55 +2857,6 @@ struct WorkerTests {
             }
         }
         print("PASS: a disconnect asks the host to detach its client first, and otherwise turns the tab's terminal modes off")
-        // Opened right after Intermission starts, the menu isn't cut off: an open before
-        // it has ever measured itself lays it out unseen and shows it at its size.
-        var gate = PanelReveal()
-        precondition(gate.open() == .layOutHidden, "Never measured: not shown yet")
-        precondition(gate.measure(0) == .none, "No size yet")
-        precondition(gate.measure(118) == .reveal(118), "Shown once it has its size")
-        precondition(gate.measure(452) == .resize(452), "First read arriving while open: resized")
-        precondition(gate.timeout() == .none, "Already shown")
-        gate.close()
-        precondition(gate.open() == .show(452), "Later opens show at once, at the last size")
-        var slow = PanelReveal()
-        _ = slow.open()
-        precondition(slow.timeout() == .reveal(0), "No size in time: shown as it is")
-        var closed = PanelReveal()
-        _ = closed.open(); closed.close()
-        precondition(closed.measure(200) == .resize(200), "Closed before its size came: nothing to reveal")
-        var prewarmed = PanelReveal()
-        precondition(prewarmed.measure(300) == .resize(300), "The invisible prewarm measures it")
-        precondition(prewarmed.open() == .show(300))
-        // Top-anchored under the icon, and on screen.
-        let visible = NSRect(x: 0, y: 0, width: 1512, height: 944)
-        let under = NSRect(x: 1200, y: 945, width: 24, height: 24)
-        for height in [118.0, 452.0, 746.0] {
-            let frame = PanelReveal.frame(height: height, width: 440, anchor: under, visible: visible)
-            precondition(frame.maxY == under.minY - 5 && frame.height == height && frame.maxX <= visible.maxX - 8, "\(frame)")
-        }
-        // The real menu reports its size before Ghostty is first read
-        // ("Reading Ghostty…"), and a different one once it is.
-        do {
-            func reported(_ store: SessionStore) -> (CGFloat?, CGFloat) {
-                var heights: [CGFloat] = []
-                let model = SessionPanelModel()
-                model.update(store.inventory, reset: true)
-                let hosting = NSHostingView(rootView: SessionPanel(store: store, pause: PauseCoordinator(directory: FileManager.default.temporaryDirectory
-                        .appendingPathComponent("first-open-" + UUID().uuidString)), settings: SettingsStore(), model: model,
-                    open: { _ in }, showSettings: {}, quit: {}, resize: { heights.append($0) }))
-                hosting.frame = NSRect(x: 0, y: 0, width: sessionPanelWidth, height: 200)
-                hosting.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-                hosting.layoutSubtreeIfNeeded()
-                return (heights.last, hosting.fittingSize.height)
-            }
-            let (before, beforeFits) = reported(SessionStore())
-            let (after, afterFits) = reported(SessionStore(preview: Inventory(running: true, windows: [GhosttyWindow(id: "w", tabs: realisticTabs(NSHomeDirectory()))])))
-            precondition(before.map { abs($0 - beforeFits) <= 1 } == true, "Before the first read: \(String(describing: before)) vs \(beforeFits)")
-            precondition(after.map { abs($0 - afterFits) <= 1 } == true, "After it: \(String(describing: after)) vs \(afterFits)")
-            precondition(after! > before! + 100, "The first read changes the size, so it must be applied")
-        }
-        print("PASS: the first open lays the menu out unseen and shows it at its measured size, before or after Ghostty's first read")
         // A disconnected-tab record saved before changedAt (or the other later fields)
         // existed must still read back, or the whole saved list would be dropped.
         do {
@@ -2492,8 +3146,31 @@ struct WorkerTests {
             try JSONEncoder().encode(edited).write(to: file)
             BeforePausingPane.binding(store, .claude, \.timeoutMinutes).wrappedValue = 25
             precondition(AppSettings.rejoinCommands(at: file) == ["hop"])
-            precondition(SettingsSection.allCases == [.status, .beforePausing] && SettingsRedesignView(store: store).section == .beforePausing,
-                         "Opens on Before Pausing")
+            precondition(SettingsSection.allCases == [.general, .status, .beforePausing] && SettingsRedesignView(store: store).section == .general,
+                         "Opens on the first page in the sidebar, General")
+            // The shortcut: ⇧⌘I until changed; changed, or turned off, it's kept in the file
+            // beside the other settings, and an edit elsewhere in the file survives.
+            precondition(store.value.effectiveMenuShortcut == .standard && MenuShortcut.standard.symbols == ["⇧", "⌘", "I"])
+            let recorded = MenuShortcut.from(keyCode: UInt16(kVK_ANSI_K), flags: [.option, .shift], characters: "k")
+            precondition(recorded?.symbols == ["⌥", "⇧", "K"], "\(String(describing: recorded))")
+            store.setMenuShortcut(recorded)
+            let reread = SettingsStore(url: file)
+            precondition(reread.value.effectiveMenuShortcut == recorded, "kept in the file")
+            precondition(AppSettings.rejoinCommands(at: file) == ["hop"], "the rest of the file is kept")
+            store.setMenuShortcut(nil)
+            precondition(store.value.effectiveMenuShortcut == nil && SettingsStore(url: file).value.effectiveMenuShortcut == nil, "turned off stays off")
+            precondition(BeforePausingPane.binding(store, .claude, \.timeoutMinutes).wrappedValue == 25)
+            // Only keys that can't be ordinary typing: ⌘, ⌃ or ⌥ with a real key.
+            precondition(MenuShortcut.from(keyCode: UInt16(kVK_ANSI_I), flags: [.shift], characters: "I") == nil)
+            precondition(MenuShortcut.from(keyCode: UInt16(kVK_ANSI_I), flags: [], characters: "i") == nil)
+            precondition(MenuShortcut.from(keyCode: UInt16(kVK_Escape), flags: [.command], characters: "\u{1b}") == nil)
+            precondition(MenuShortcut.from(keyCode: UInt16(kVK_Shift), flags: [.command, .shift], characters: "") == nil)
+            precondition(MenuShortcut.from(keyCode: UInt16(kVK_F5), flags: [.control], characters: "\u{F708}")?.symbols == ["⌃", "F5"])
+            precondition(MenuShortcut.from(keyCode: UInt16(kVK_Space), flags: [.command, .option], characters: " ")?.symbols == ["⌥", "⌘", "Space"])
+            // Registered with macOS and let go again.
+            let hotKey = GlobalHotKey()
+            if hotKey.register(.standard) { hotKey.unregister() }
+            precondition(hotKey.register(nil), "off registers nothing")
         }
         // Setup asks the app to quit, from another process; only the app knows whether it
         // can. One stand-in for the app, busy the first time, and one for setup.
@@ -4044,8 +4721,9 @@ struct WorkerTests {
             precondition(versions.claudeTabsOnOlderVersion == 0, "No note when the installed version is unknown")
             versions.installedClaudeVersion = "2.1.327"
             precondition(versions.claudeTabsOnOlderVersion == 2)
-            // The Open Tabs heading fits Restart All and Pause All beside it,
-            // untruncated.
+            // Restart All and Save All fit on the Open Tabs heading, untruncated, and Save
+            // All's outcome in the toolbar, even at the window's narrowest; every outcome
+            // fits its slot in two lines at most.
             do {
                 func width<V: View>(_ view: V) -> CGFloat {
                     let host = NSHostingView(rootView: view); host.frame = NSRect(x: 0, y: 0, width: 800, height: 100)
@@ -4055,13 +4733,12 @@ struct WorkerTests {
                     .modifier(ActionButtonStyling(role: .allGrey)))
                 let save = width(Button {} label: { Label("Save All", systemImage: SessionRowAction.pause.symbol).labelStyle(.titleAndIcon).imageScale(.small) }
                     .modifier(ActionButtonStyling(role: .header)))
+                // The heading: margins, icon, word, the recaps button, then both buttons.
                 let title = width(Text("Open Tabs").font(SessionPanel.headingFont))
-                let needed = 6 + 10 + title + 8 + restart + 6 + save + 10 + 6
-                precondition(needed <= sessionPanelWidth, "Tabs heading needs \(needed)pt of \(sessionPanelWidth)pt")
-            }
-            // Save All's outcome sits in the top bar beside the name and pin: every
-            // message fits there, in two lines at most.
-            do {
+                let needed = 10 + 10 + 20 + 6 + title + 6 + 24 + 8 + restart + 6 + save + 10 + 10
+                precondition(needed <= sessionWindowMinWidth, "The Open Tabs heading needs \(needed)pt of \(sessionWindowMinWidth)pt")
+                // The toolbar: traffic lights and their margin, then the outcome.
+                precondition(80 + AllActions.outcomeWidth + 20 <= sessionWindowMinWidth)
                 let phases: [(WorkspaceSaver.Phase, [String]?, Bool, Bool)] = [
                     (.pausing(name: "x", total: 12), [], false, false), (.done(name: "x", launch: 1), [], false, false),
                     (.done(name: "x", launch: 1), nil, false, false), (.done(name: "x", launch: 1), [], true, false),
@@ -4071,8 +4748,8 @@ struct WorkerTests {
                 for (phase, running, failing, restarting) in phases {
                     let words = WorkspaceSaver.status(phase, stillRunning: running, remaining: 12, autosaveFailing: failing, restarting: restarting)
                     let host = NSHostingView(rootView: Text(words).font(.system(size: 12)).fixedSize())
-                    // Margins, mark, name and pin, the gap, then the badge and its own gap.
-                    let room = sessionPanelWidth - 32 - 18 - 8 - 100 - 12 - 14 - 8
+                    // The badge and its gap come out of the slot.
+                    let room = AllActions.outcomeWidth - 22
                     precondition(host.fittingSize.width <= room * 1.8, "\(words): \(host.fittingSize.width) of \(room)")
                 }
             }
@@ -4290,7 +4967,7 @@ struct WorkerTests {
             for (label, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
                 // Settings: both pages, the app's own SwiftUI in a drawn window frame
                 // (an offscreen render can't draw the real one).
-                for (pane, section) in [("before-pausing", SettingsSection.beforePausing), ("status", .status)] {
+                for (pane, section) in [("general", SettingsSection.general), ("before-pausing", .beforePausing), ("status", .status)] {
                     AgentSpinner.renderSeconds = 0.3
                     defer { AgentSpinner.renderSeconds = nil }
                     let view = SettingsChrome(title: "Intermission Settings", section: section,
@@ -4306,8 +4983,7 @@ struct WorkerTests {
                            width: 720, appearance: appearance, to: output.appendingPathComponent("settings-empty-instruction-" + label + ".png"))
                 // The detail alone, 440 × 720 points, one pixel per point.
                 do {
-                    let hosting = NSHostingView(rootView: SettingsDetail(section: .beforePausing, store: emptyStore, styles: MarkStyleStore.shared)
-                        .environment(\.offscreenBackdrop, true))
+                    let hosting = NSHostingView(rootView: SettingsDetail(section: .beforePausing, store: emptyStore, styles: MarkStyleStore.shared))
                     hosting.appearance = NSAppearance(named: appearance)
                     hosting.frame = NSRect(x: 0, y: 0, width: 440, height: 720)
                     hosting.layoutSubtreeIfNeeded()
@@ -4331,8 +5007,39 @@ struct WorkerTests {
                 ]
                 model.update(inventory(tabs), operations: renderPause.operations, reset: true)
                 let view = SessionPanel(store: SessionStore(), pause: renderPause, settings: reloaded, model: model,
-                                        open: { _ in }, showSettings: {}, quit: {}, resize: { _ in })
-                try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent("panel-" + label + ".png"))
+                                        open: { _ in })
+                try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent("panel-" + label + ".png"))
+                // Recaps: a button after each Claude row's dot and one on the heading;
+                // closed, then all open.
+                do {
+                    let home = NSHomeDirectory()
+                    let recapTabs = remoteTabs(home).prefix(1) + localTabs(home) + [GhosttyTab(id: "house", name: "✳ house", terminals: [
+                        Terminal(id: "t-house", cwd: home + "/projects/house", provider: .claude, sessionID: "s-house")])]
+                    let fixed = ["s-ops": Recap(text: "Moving the docs site to the new theme, which now builds cleanly. Next, fix the broken links in the API reference, then choose a quiet time to deploy it.", at: Date().addingTimeInterval(-3 * 3600 - 60)),
+                                 "s-intermission": Recap(text: "The pricing page is live on the website. Next, choose how the plans show on phones.", at: Date().addingTimeInterval(-720))]
+                    for (state, open) in [("closed", Set<String>()), ("open", Set(fixed.keys))] {
+                        let recapModel = SessionPanelModel()
+                        let recapInventory = inventory(Array(recapTabs))
+                        recapModel.update(recapInventory, operations: [:], reset: true)
+                        let recapPause = PauseCoordinator(directory: temporary.appendingPathComponent("render-recaps-" + state + label))
+                        let recapView = SessionPanel(store: SessionStore(preview: recapInventory), pause: recapPause, settings: reloaded, model: recapModel,
+                                                     open: { _ in },
+                                                     recaps: RecapStore(fixed: fixed, open: open))
+                        try render(recapView, width: 760, appearance: appearance, to: output.appendingPathComponent("recaps-" + state + "-" + label + ".png"))
+                        // A long recap in a narrow window: cut at three lines, its age kept.
+                        if state == "open" {
+                            let long = Recap(text: String(repeating: "Moved the billing jobs onto the new queue and checked every retry. ", count: 12),
+                                             at: Calendar.current.date(byAdding: .day, value: -1, to: Date())!)
+                            try render(RecapBlock(recap: long).frame(width: 426).padding(12).background(Color(nsColor: .textBackgroundColor)), width: 450, appearance: appearance,
+                                       to: output.appendingPathComponent("recap-long-" + label + ".png"))
+                        }
+                        // The whole window as it opens, its toolbar empty until Save All runs.
+                        if state == "open" {
+                            try render(WindowFrame(toolbar: EmptyView(), content: recapView), width: 760, appearance: appearance,
+                                       to: output.appendingPathComponent("window-" + label + ".png"))
+                        }
+                    }
+                }
                 // Restore after Ghostty closed: offered, under way, stopped; and a
                 // saved session Restore is reopening, which offers no Resume.
                 do {
@@ -4368,8 +5075,8 @@ struct WorkerTests {
                         let holds = state == "running" || state == "stopped"
                         if holds { precondition(renderPause.reserve([savedID]).isEmpty) }
                         let restoreView = SessionPanel(store: SessionStore(), pause: renderPause, settings: reloaded, model: restoreModel,
-                            open: { _ in }, showSettings: {}, quit: {}, resize: { _ in })
-                        try render(restoreView, width: 500, appearance: appearance,
+                            open: { _ in })
+                        try render(restoreView, width: 760, appearance: appearance,
                                    to: output.appendingPathComponent("restore-" + state + "-" + label + ".png"))
                         if holds { renderPause.release([savedID]) }
                     }
@@ -4402,9 +5109,9 @@ struct WorkerTests {
                         model.update(liveInventory, operations: statePause.operations, reset: true)
                         model.autosave = autosave
                         let view = SessionPanel(store: SessionStore(preview: liveInventory), pause: statePause,
-                                                settings: reloaded, model: model, open: { _ in }, showSettings: {}, quit: {}, resize: { _ in },
+                                                settings: reloaded, model: model, open: { _ in },
                                                 saver: renderSaver)
-                        try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent("save-" + state + "-" + label + ".png"))
+                        try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent("save-" + state + "-" + label + ".png"))
                     }
                     // Before any save is under way, so no save outcome line competes with it.
                     try saveView("autosave-failing", tabs: liveTabs,
@@ -4448,8 +5155,8 @@ struct WorkerTests {
                         model.autosave = SessionPanel.autosaveNote(savedAt: Date().timeIntervalSince1970 - 20, error: nil,
                             current: WorkspaceSnapshot.capture(shown, operations: detachPause.operations, ghosttyLaunchedAt: 1, now: Date().timeIntervalSince1970))
                         let view = SessionPanel(store: SessionStore(preview: shown), pause: detachPause, settings: reloaded, model: model,
-                                                open: { _ in }, showSettings: {}, quit: {}, resize: { _ in }, saver: renderSaver)
-                        try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent("save-detached-" + label + ".png"))
+                                                open: { _ in }, saver: renderSaver)
+                        try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent("save-detached-" + label + ".png"))
                         // One place to save, one to restore: running, just saved,
                         // Ghostty reopened, some restored, and a new tab beside an older
                         // autosave.
@@ -4493,9 +5200,8 @@ struct WorkerTests {
                                 let model = SessionPanelModel()
                                 model.update(picture, operations: [:], reset: true)
                                 model.autosave = SessionPanel.autosaveNote(savedAt: now - 20, error: nil, current: kept, saved: userSaved)
-                                try render(SessionPanel(store: SessionStore(preview: picture), pause: idle, settings: reloaded, model: model, open: { _ in }, showSettings: {}, quit: {},
-                                    resize: { _ in }, saver: WorkspaceSaver(store: SavedWorkspaceStore(directory: temporary.appendingPathComponent("readme-slot")))).environment(\.controlActiveState, .key),
-                                    width: 500, appearance: appearance, to: output.appendingPathComponent("readme.png"))
+                                try render(SessionPanel(store: SessionStore(preview: picture), pause: idle, settings: reloaded, model: model, open: { _ in }, saver: WorkspaceSaver(store: SavedWorkspaceStore(directory: temporary.appendingPathComponent("readme-slot")))).environment(\.controlActiveState, .key),
+                                    width: 760, appearance: appearance, to: output.appendingPathComponent("readme.png"))
                                 AgentSpinner.renderSeconds = nil
                             }
                             let states: [(String, Inventory, PauseCoordinator, [RestoreOffer])] = [
@@ -4511,9 +5217,9 @@ struct WorkerTests {
                                 model.autosave = SessionPanel.autosaveNote(savedAt: now - 20, error: nil,
                                     current: WorkspaceSnapshot.capture(tabs, operations: coordinator.operations, ghosttyLaunchedAt: 1, now: now), saved: userSaved)
                                 let view = SessionPanel(store: SessionStore(preview: tabs), pause: coordinator, settings: reloaded, model: model,
-                                    open: { _ in }, showSettings: {}, quit: {}, resize: { _ in },
+                                    open: { _ in },
                                     saver: state == "saved" ? renderSaver : WorkspaceSaver(store: SavedWorkspaceStore(directory: temporary.appendingPathComponent("one-place-slot-" + label))))
-                                try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent("one-place-" + state + "-" + label + ".png"))
+                                try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent("one-place-" + state + "-" + label + ".png"))
                             }
                         }
                     }
@@ -4526,9 +5232,9 @@ struct WorkerTests {
                         let model = SessionPanelModel()
                         model.update(noWindows, operations: [:], reset: true)
                         let view = SessionPanel(store: SessionStore(preview: noWindows), pause: PauseCoordinator(directory: temporary.appendingPathComponent("render-after-pause" + label)),
-                                                settings: reloaded, model: model, open: { _ in }, showSettings: {}, quit: {}, resize: { _ in },
+                                                settings: reloaded, model: model, open: { _ in },
                                                 saver: renderSaver)
-                        try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent("save-windows-closed-" + label + ".png"))
+                        try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent("save-windows-closed-" + label + ".png"))
                     }
 
                     // Pause All of every tab, quit, Ghostty opened and closed with
@@ -4553,22 +5259,55 @@ struct WorkerTests {
                             blank.endedAt = 1795817640; blank.endReason = .processEnded
                             try JSONEncoder().encode(blank).write(to: liveStore.previousDirectory.appendingPathComponent("1795817634.json"))
                             let blankTab = [GhosttyTab(id: "new", name: "~", terminals: [Terminal(id: "t-new", cwd: home)])]
-                            func shown(_ name: String, launch: TimeInterval) throws {
+                            func shown(_ name: String, launch: TimeInterval, tabs: [GhosttyTab]? = nil,
+                                       recaps: RecapStore? = nil) throws {
+                                let tabs = tabs ?? blankTab
+                                let recaps = recaps ?? RecapStore(fixed: [:])
                                 let controller = RestoreController(workspace: WorkspaceSnapshotStore(directory: dir), launchDate: { launch })
-                                controller.refresh(inventory(blankTab))
+                                controller.refresh(inventory(tabs))
                                 let model = SessionPanelModel()
-                                model.update(inventory(blankTab), operations: [:], reset: true)
+                                model.update(inventory(tabs), operations: [:], reset: true)
                                 model.restores = controller.offers
                                 model.autosave = SessionPanel.autosaveNote(savedAt: Date().timeIntervalSince1970 - 5, error: nil,
-                                    current: WorkspaceSnapshot.capture(inventory(blankTab), operations: [:], ghosttyLaunchedAt: launch, now: Date().timeIntervalSince1970 - 5),
+                                    current: WorkspaceSnapshot.capture(inventory(tabs), operations: [:], ghosttyLaunchedAt: launch, now: Date().timeIntervalSince1970 - 5),
                                     saved: slot.current)
-                                let view = SessionPanel(store: SessionStore(preview: inventory(blankTab)),
+                                let view = SessionPanel(store: SessionStore(preview: inventory(tabs)),
                                     pause: PauseCoordinator(directory: temporary.appendingPathComponent("render-" + name + label + UUID().uuidString)),
-                                    settings: reloaded, model: model, open: { _ in }, showSettings: {}, quit: {}, resize: { _ in },
-                                    saver: WorkspaceSaver(store: slot))
-                                try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent(name + "-" + label + ".png"))
+                                    settings: reloaded, model: model, open: { _ in },
+                                    saver: WorkspaceSaver(store: slot), recaps: recaps)
+                                try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent(name + "-" + label + ".png"))
                             }
                             try shown("saved-after-pause-all", launch: 1795817700)
+                            // The tabs open, a save and an autosave of different tabs:
+                            // each way of telling the two sections apart.
+                            func sections() throws {
+                                do {
+                                    let controller = RestoreController(workspace: WorkspaceSnapshotStore(directory: dir), launchDate: { 1795823700 })
+                                    // As in a real window: every Claude tab shows its state
+                                    // mark at the left, level with the headings' icons.
+                                    let marked = liveTabs.map { tab -> GhosttyTab in
+                                        GhosttyTab(id: tab.id, name: tab.name, terminals: tab.terminals.map { terminal in
+                                            var terminal = terminal
+                                            if terminal.provider == .claude || terminal.remoteAgent == .claude {
+                                                terminal.agentActivity = terminal.id.hasSuffix("ops") ? .busy : .idle }
+                                            return terminal
+                                        }, focusedTerminalID: tab.focusedTerminalID)
+                                    }
+                                    let open = inventory(marked)
+                                    controller.refresh(open)
+                                    let model = SessionPanelModel()
+                                    model.update(open, operations: [:], reset: true)
+                                    model.restores = controller.offers
+                                    model.autosave = SessionPanel.autosaveNote(savedAt: Date().timeIntervalSince1970 - 5, error: nil,
+                                        current: WorkspaceSnapshot.capture(open, operations: [:], ghosttyLaunchedAt: 1795823700, now: Date().timeIntervalSince1970 - 5),
+                                        saved: slot.current)
+                                    let view = SessionPanel(store: SessionStore(preview: open),
+                                        pause: PauseCoordinator(directory: temporary.appendingPathComponent("render-sections" + label + UUID().uuidString)),
+                                        settings: reloaded, model: model, open: { _ in }, saver: WorkspaceSaver(store: slot))
+                                    try render(WindowFrame(toolbar: EmptyView(), content: view), width: 760, appearance: appearance,
+                                               to: output.appendingPathComponent("sections-" + label + ".png"))
+                                }
+                            }
                             // The save's own tab names: the filed run's disconnected tabs
                             // read "~", which the names option would show.
                             var different = mine.snapshot
@@ -4583,10 +5322,79 @@ struct WorkerTests {
                             // Both rows, then the
                             // autosave on its own.
                             try shown("picked-both", launch: 1795823700)
+                            try sections()
+                            // Save All's name box, filled with the last set's name, and
+                            // with a new one; then two sets side by side.
+                            for (name, initial) in [("save-name-replaces", nil), ("save-name-new", "before update")] as [(String, String?)] {
+                                let box = SaveNameBox(saver: WorkspaceSaver(store: slot), save: { _ in }, cancel: {}, initialName: initial)
+                                    .background(Color(nsColor: .windowBackgroundColor))
+                                try render(box, width: 320, appearance: appearance, to: output.appendingPathComponent(name + "-" + label + ".png"))
+                            }
+                            do {
+                                var second = mine
+                                second.id = "set-render"; second.name = "before update"; second.named = true
+                                second.savedAt = mine.savedAt + 3600; second.snapshot.capturedAt = mine.snapshot.capturedAt + 3600
+                                second.snapshot.windows[0].tabs.removeLast()
+                                try slot.replace(with: second, now: second.savedAt)
+                                defer { try? slot.delete(id: "set-render", now: second.savedAt + 1) }
+                                try shown("sets-two", launch: 1795823700)
+                                // A set's name clicked to rename it; then a name another set has.
+                                RestoreRow.rendersRenameFor = (.set("set-render"), "before update", nil)
+                                try shown("set-rename", launch: 1795823700)
+                                RestoreRow.rendersRenameFor = (.set("set-render"), "Workspace 1", "Name already used")
+                                try shown("set-rename-taken", launch: 1795823700)
+                                RestoreRow.rendersRenameFor = nil
+                            }
                             // The chevron opened on Pause All's row: its tabs, numbered.
                             RestoreRow.rendersNamesFor = .saved
                             try shown("names-open", launch: 1795823700)
+                            // The save's tabs as the open ones are shown: one of them open again
+                            // already (its Restore off), the recaps closed and then opened.
+                            do {
+                                let recaps = RecapStore(fixed: [
+                                    "s-ops": Recap(text: "Moving the docs site to the new theme, which now builds cleanly. Next, fix the broken links in the API reference, then choose a quiet time to deploy it.", at: Date().addingTimeInterval(-3 * 3600 - 60)),
+                                    "s-intermission": Recap(text: "The pricing page is live on the website. Next, choose how the plans show on phones.", at: Date().addingTimeInterval(-720))])
+                                let reopened = blankTab + [GhosttyTab(id: "again", name: "✳ intermission", terminals: [
+                                    Terminal(id: "t-again", cwd: home + "/projects/intermission", provider: .claude, sessionID: "s-intermission")])]
+                                try shown("saved-tabs", launch: 1795823700, tabs: reopened, recaps: recaps)
+                                SavedTabRows.rendersRecapsOpen = true
+                                defer { SavedTabRows.rendersRecapsOpen = false }
+                                try shown("saved-tabs-recaps", launch: 1795823700, tabs: reopened, recaps: recaps)
+                            }
                             RestoreRow.rendersNamesFor = nil
+                            // Save All part-way through Workspace 1: its card says "Saving…", as
+                            // the toolbar does, never "Saved" at the time it started.
+                            do {
+                                let open = inventory(liveTabs)
+                                let saver = WorkspaceSaver(store: slot)
+                                var finishSave: (@MainActor () -> Void)?
+                                saver.save(snapshot: mine.snapshot, named: "Workspace 1", now: Date(timeIntervalSince1970: mine.savedAt + 7200),
+                                           pauseAll: { done in finishSave = done; return 5 }, operations: { [:] })
+                                let controller = RestoreController(workspace: WorkspaceSnapshotStore(directory: dir), launchDate: { 1795823700 })
+                                controller.refresh(open)
+                                let model = SessionPanelModel()
+                                model.update(open, operations: [:], reset: true)
+                                model.restores = controller.offers
+                                // The open tabs are the set being written: its card is theirs.
+                                model.autosave = SessionPanel.autosaveNote(savedAt: Date().timeIntervalSince1970 - 5, error: nil,
+                                    current: WorkspaceSnapshot.capture(open, operations: [:], ghosttyLaunchedAt: 1795823700, now: Date().timeIntervalSince1970 - 5),
+                                    saved: slot.current, saving: true)
+                                let pause = PauseCoordinator(directory: temporary.appendingPathComponent("render-saving" + label + UUID().uuidString))
+                                let store = SessionStore(preview: open)
+                                let view = SessionPanel(store: store, pause: pause, settings: reloaded, model: model, open: { _ in }, saver: saver)
+                                try render(WindowFrame(toolbar: SaveOutcome(saver: saver, pause: pause, store: store), content: view), width: 760,
+                                           appearance: appearance, to: output.appendingPathComponent("set-saving-" + label + ".png"))
+                                // Done: the set is the tabs open, its chevron opened on them,
+                                // each one's Restore off.
+                                finishSave?()
+                                model.autosave = SessionPanel.autosaveNote(savedAt: Date().timeIntervalSince1970 - 5, error: nil,
+                                    current: WorkspaceSnapshot.capture(open, operations: [:], ghosttyLaunchedAt: 1795823700, now: Date().timeIntervalSince1970 - 5),
+                                    saved: slot.current)
+                                LiveAutosaveRow.rendersNamesOpen = true
+                                defer { LiveAutosaveRow.rendersNamesOpen = false }
+                                try render(WindowFrame(toolbar: SaveOutcome(saver: saver, pause: pause, store: store), content: view), width: 760,
+                                           appearance: appearance, to: output.appendingPathComponent("set-open-tabs-" + label + ".png"))
+                            }
                             // The autosave alone takes the main row's look.
                             try slot.delete(now: mine.savedAt + 1)
                             try shown("picked-alone", launch: 1795823700)
@@ -4644,12 +5452,12 @@ struct WorkerTests {
                         let quiet = WorkspaceSaver(store: SavedWorkspaceStore(directory: temporary.appendingPathComponent("render-quiet-" + label)))
                         var view: AnyView = AnyView(SessionPanel(store: SessionStore(preview: shownInventory),
                             pause: PauseCoordinator(directory: temporary.appendingPathComponent("render-" + state + label)),
-                            settings: reloaded, model: model, open: { _ in }, showSettings: {}, quit: {}, resize: { _ in }, saver: quiet))
+                            settings: reloaded, model: model, open: { _ in }, saver: quiet))
                         if confirm {
                             view = AnyView(RestoreRow(offer: savedOffer, restore: {}, dismiss: {}, showsDeleteConfirmation: true)
-                                .padding(6).frame(width: sessionPanelWidth - 40).background(Color(nsColor: .windowBackgroundColor)))
+                                .padding(6).frame(width: sessionWindowMinWidth - 40).background(Color(nsColor: .windowBackgroundColor)))
                         }
-                        try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent(state + "-" + label + ".png"))
+                        try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent(state + "-" + label + ".png"))
                     }
 
                     // Restart: two tabs on an older Claude Code; billing waiting for
@@ -4681,8 +5489,8 @@ struct WorkerTests {
                         model.autosave = autosavedNote
                         let quiet = WorkspaceSaver(store: SavedWorkspaceStore(directory: temporary.appendingPathComponent("render-quiet-" + state + label)))
                         let view = SessionPanel(store: SessionStore(preview: versionInventory), pause: restartPause, settings: reloaded, model: model,
-                                                open: { _ in }, showSettings: {}, quit: {}, resize: { _ in }, saver: quiet)
-                        try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent(state + "-" + label + ".png"))
+                                                open: { _ in }, saver: quiet)
+                        try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent(state + "-" + label + ".png"))
                     }
                     _ = versionTabs; versionTabs = []
 
@@ -4698,8 +5506,8 @@ struct WorkerTests {
                         model.autosave = autosavedNote
                         let quiet = WorkspaceSaver(store: SavedWorkspaceStore(directory: temporary.appendingPathComponent("render-quiet-remote" + label)))
                         let view = SessionPanel(store: SessionStore(preview: remoteInventory), pause: remotePause, settings: reloaded, model: model,
-                                                open: { _ in }, showSettings: {}, quit: {}, resize: { _ in }, saver: quiet)
-                        try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent("remote-" + label + ".png"))
+                                                open: { _ in }, saver: quiet)
+                        try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent("remote-" + label + ".png"))
                         // Heading variants: the same state with each heading type, all
                         // with the tighter spacing; render only, the app keeps
                         // `shipped`.
@@ -4717,8 +5525,8 @@ struct WorkerTests {
                             for (name, style) in variants {
                                 SessionPanel.heading = style
                                 let view = SessionPanel(store: SessionStore(preview: remoteInventory), pause: remotePause, settings: reloaded, model: model,
-                                                        open: { _ in }, showSettings: {}, quit: {}, resize: { _ in }, saver: quiet)
-                                try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent("headings-" + name + ".png"))
+                                                        open: { _ in }, saver: quiet)
+                                try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent("headings-" + name + ".png"))
                             }
                         }
                         // The status dots, every kind at once: one waiting for the user,
@@ -4740,8 +5548,8 @@ struct WorkerTests {
                             dotModel.update(dotInventory, operations: [:], reset: true)
                             dotModel.autosave = autosavedNote
                             let view = SessionPanel(store: SessionStore(preview: dotInventory), pause: remotePause, settings: reloaded, model: dotModel,
-                                                    open: { _ in }, showSettings: {}, quit: {}, resize: { _ in }, saver: quiet)
-                            try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent("dots-" + label + ".png"))
+                                                    open: { _ in }, saver: quiet)
+                            try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent("dots-" + label + ".png"))
                         }
                         // The two marks as they show: every agent state, a tab mid-pause
                         // (orb, spinner after the name, its note), one needing
@@ -4774,17 +5582,17 @@ struct WorkerTests {
                             orbModel.autosave = autosavedNote
                             func orbView() -> some View {
                                 SessionPanel(store: SessionStore(preview: orbInventory), pause: orbPause, settings: reloaded, model: orbModel,
-                                             open: { _ in }, showSettings: {}, quit: {}, resize: { _ in }, saver: quiet)
+                                             open: { _ in }, saver: quiet)
                             }
                             defer { AgentSpinner.renderSeconds = nil }
                             AgentSpinner.renderSeconds = 1.3
-                            try render(orbView(), width: 500, appearance: appearance, to: output.appendingPathComponent("marks-" + label + ".png"))
+                            try render(orbView(), width: 760, appearance: appearance, to: output.appendingPathComponent("marks-" + label + ".png"))
                             if ProcessInfo.processInfo.environment["INTERMISSION_ORB_FRAMES"] != nil {
                                 let frames = output.appendingPathComponent("orb-frames-" + label)
                                 try? FileManager.default.createDirectory(at: frames, withIntermediateDirectories: true)
                                 for frame in 0..<120 {
                                     AgentSpinner.renderSeconds = Double(frame) / 30
-                                    try render(orbView(), width: 500, appearance: appearance,
+                                    try render(orbView(), width: 760, appearance: appearance,
                                                to: frames.appendingPathComponent(String(format: "%04d.png", frame)))
                                 }
                             }
@@ -4819,8 +5627,8 @@ struct WorkerTests {
                             for (name, style) in iconVariants {
                                 SessionPanel.heading = style
                                 let view = SessionPanel(store: SessionStore(preview: remoteInventory), pause: iconPause, settings: reloaded, model: iconModel,
-                                                        open: { _ in }, showSettings: {}, quit: {}, resize: { _ in }, saver: quiet)
-                                try render(view, width: 500, appearance: appearance, to: output.appendingPathComponent("heading-icons-" + name + ".png"))
+                                                        open: { _ in }, saver: quiet)
+                                try render(view, width: 760, appearance: appearance, to: output.appendingPathComponent("heading-icons-" + name + ".png"))
                             }
                         }
                     }
@@ -4832,8 +5640,8 @@ struct WorkerTests {
                     let fixtureModel = SessionPanelModel()
                     fixtureModel.update(fixtureInventory, operations: fixturePause.operations, reset: true)
                     let fixtureView = SessionPanel(store: SessionStore(), pause: fixturePause, settings: reloaded, model: fixtureModel,
-                        open: { _ in }, showSettings: {}, quit: {}, resize: { _ in })
-                    try render(fixtureView, width: 500, appearance: appearance, to: output.appendingPathComponent("retained-docs-" + phase + "-" + label + ".png"))
+                        open: { _ in })
+                    try render(fixtureView, width: 760, appearance: appearance, to: output.appendingPathComponent("retained-docs-" + phase + "-" + label + ".png"))
                 }
                 // Check long status labels and progress without a live session.
                 let statusPause = PauseCoordinator(directory: temporary.appendingPathComponent("render-statuses"))
@@ -4847,8 +5655,8 @@ struct WorkerTests {
                 let statusModel = SessionPanelModel()
                 statusModel.update(inventory(statusTabs), operations: statusPause.operations, reset: true)
                 let statusView = SessionPanel(store: SessionStore(preview: inventory(statusTabs)), pause: statusPause, settings: reloaded, model: statusModel,
-                    open: { _ in }, showSettings: {}, quit: {}, resize: { _ in })
-                try render(statusView, width: 500, appearance: appearance, to: output.appendingPathComponent("panel-statuses-" + label + ".png"))
+                    open: { _ in })
+                try render(statusView, width: 760, appearance: appearance, to: output.appendingPathComponent("panel-statuses-" + label + ".png"))
 
                 // The shared realistic set, as every other render uses it, with the hop
                 // restart verb set.
@@ -4860,8 +5668,8 @@ struct WorkerTests {
                 actualModel.update(inventory(actualTabs), operations: actualPause.operations, reset: true)
                 precondition(actualModel.openSessions.map { SessionPanelRow.displayName($0, operation: nil) } == ["mobile", "billing", "api", "ops", "intermission"])
                 let actualView = SessionPanel(store: SessionStore(preview: inventory(actualTabs)), pause: actualPause, settings: reloaded, model: actualModel,
-                    open: { _ in }, showSettings: {}, quit: {}, resize: { _ in })
-                try render(actualView, width: 500, appearance: appearance, to: output.appendingPathComponent("panel-actual-" + label + ".png"))
+                    open: { _ in })
+                try render(actualView, width: 760, appearance: appearance, to: output.appendingPathComponent("panel-actual-" + label + ".png"))
 
                 // The same, with ops mid-pause.
                 let designPause = PauseCoordinator(directory: temporary.appendingPathComponent("render-designs"))
@@ -4871,8 +5679,8 @@ struct WorkerTests {
                 let designModel = SessionPanelModel()
                 designModel.update(inventory(actualTabs), operations: designPause.operations, reset: true)
                 let designView = SessionPanel(store: SessionStore(preview: inventory(actualTabs)), pause: designPause, settings: reloaded, model: designModel,
-                    open: { _ in }, showSettings: {}, quit: {}, resize: { _ in })
-                try render(designView, width: 500, appearance: appearance, to: output.appendingPathComponent("design-" + label + ".png"))
+                    open: { _ in })
+                try render(designView, width: 760, appearance: appearance, to: output.appendingPathComponent("design-" + label + ".png"))
 
             }
             print("PASS: native view snapshots rendered without ordering any window onscreen")

@@ -1,10 +1,9 @@
 import AppKit
 import SwiftUI
 
-// 440pt: the Open Tabs heading holds Restart All and Save All, each
-// icon plus word, without truncating (measured 434pt); rows have room for
-// Restart and Pause side by side.
-let sessionPanelWidth: CGFloat = 440
+// The window's narrowest: room for the toolbar's outcome line and both buttons; the rows
+// were designed for 440.
+let sessionWindowMinWidth: CGFloat = 560
 
 struct PanelSession: Identifiable {
     let window: GhosttyWindow
@@ -57,13 +56,6 @@ struct ActionButtonStyling: ViewModifier {
         case .header, .restore: content.buttonStyle(.borderedProminent).controlSize(.large)
         }
     }
-}
-
-// The window itself carries the menu material (see SessionPanelController);
-// offscreen renders have no window behind them, so they draw a flat backdrop.
-private struct OffscreenBackdropKey: EnvironmentKey { static let defaultValue = false }
-extension EnvironmentValues {
-    var offscreenBackdrop: Bool { get { self[OffscreenBackdropKey.self] } set { self[OffscreenBackdropKey.self] = newValue } }
 }
 
 struct SessionRowPresentation {
@@ -215,16 +207,18 @@ struct AutosaveNote: Equatable {
     var missed = false
     // Only plain shells open: nothing worth a row beside a saved one.
     var blank = false
+    // The set these open tabs are, when they are one: its card leads with the name, and
+    // its chevron lists the set's tabs, all open. Otherwise the open tabs themselves.
+    var name: String? = nil
+    var snapshot: WorkspaceSnapshot? = nil
 }
 
 @MainActor
 final class SessionPanelModel: ObservableObject {
     @Published private(set) var sessions: [PanelSession] = []
-    @Published var pinned = false
-    // On screen: the orbs animate only then, so a closed menu costs nothing.
+    // On screen: the marks animate only then, so a hidden window costs nothing.
     @Published var visible = false
     @Published var selectedID: String?
-    @Published var maximumListHeight: CGFloat = 600
     // The row under the pointer, so the hairlines beside it can step aside.
     @Published var hoveredID: String?
     // The workspaces Restore offers (the user's save, then the autosave), applied only
@@ -240,20 +234,21 @@ final class SessionPanelModel: ObservableObject {
     // Pause All; then Pause All's save, then the autosave when it holds different tabs.
     var shownRestores: [RestoreOffer] {
         let unfinished = restores.filter(\.needsRecovery)
-        let rest = [RestoreSource.saved, .autosaved].compactMap { source in
-            restores.first { $0.source == source && !unfinished.map(\.source).contains(source) }
-        }
-        return unfinished + rest
+        // The rest as Restore orders them: the sets, newest first, then the autosave.
+        return unfinished + restores.filter { !$0.needsRecovery }
     }
+    // Save All's name box is open: from the button, or ⌘S in the menu bar.
+    @Published var namingSave = false
     var liveAutosave: AutosaveNote? { liveRow(restorable: false) }
     // `restorable`: some open tab is saved in place. This row is the only way
     // to restore them together, so it shows whatever else is offered.
     func liveRow(restorable: Bool) -> AutosaveNote? {
         guard let note = autosave else { return nil }
         if note.warning { return note }
+        // Tabs a listed set holds are that set's: its own card shows them, restoring the
+        // saved ones in place included. Never a second card for them.
+        if let open = note.snapshot, restores.contains(where: { $0.source.isSaved && $0.snapshot.sameTabs(as: open) }) { return nil }
         if note.live && restorable { return note }
-        // The user's save stands beside an older autosave of other tabs.
-        if note.live && note.saved && !restores.contains(where: { $0.source == .saved }) { return note }
         // A Paused offer doesn't hide it: the two are different workspaces. But open
         // tabs of plain shells only (Ghostty just reopened) add nothing beside a saved
         // row.
@@ -347,43 +342,26 @@ struct SessionPanel: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject var model: SessionPanelModel
     var open: (PanelSession) -> Void
-    var showSettings: () -> Void
-    var quit: () -> Void
-    var resize: (CGFloat) -> Void
     var restoreWorkspace: (RestoreSource) -> Void = { _ in }
+    // One saved tab's own Restore: the set, and the tab's item in its restore.
+    var restoreTab: (RestoreSource, Int) -> Void = { _, _ in }
     var dismissRestore: (RestoreSource) -> Void = { _ in }
     var continueRestore: (RestoreSource) -> Void = { _ in }
     var openGhostty: (RestoreSource) -> Void = { _ in }
-    var deleteSaved: () -> Void = {}
-    // Pause All: the outcome line under the header.
+    var deleteSaved: (RestoreSource) -> Void = { _ in }
+    // A set's new name from its card: nil when done, else why not.
+    var renameSet: (RestoreSource, String) -> String? = { _, _ in nil }
+    // Told the list's height whenever it changes: the window's height follows it.
+    var fit: (CGFloat) -> Void = { _ in }
+    // Save All: its state, and what clicking it does. Offscreen renders may have none.
     var saver: WorkspaceSaver? = nil
-    var commitSave: () -> Void = {}
-    @ViewState private var listHeight: CGFloat = 100
-    @Environment(\.offscreenBackdrop) private var offscreenBackdrop
+    private static let idleSaver = WorkspaceSaver()
+    var commitSave: (String) -> Void = { _ in }
+    // Claude Code's recap of each session, and which are open.
+    @ObservedObject var recaps: RecapStore = RecapStore(fixed: [:])
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                IntermissionMark().fill(.primary).frame(width: 18, height: 18).accessibilityHidden(true)
-                // Title and pin share a text baseline, so the pin sits like a letter
-                // beside the word rather than floating at the line's centre.
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text("Intermission").font(.system(size: 13, weight: .semibold))
-                    Button { model.pinned.toggle() } label: {
-                        Text(Image(systemName: model.pinned ? "pin.fill" : "pin")).font(.system(size: 13))
-                            .foregroundStyle(model.pinned ? Color.accentColor : Color.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Keep open")
-                    .accessibilityValue(model.pinned ? "On" : "Off")
-                    .hoverTip(model.pinned ? "Let the menu close when you click elsewhere" : "Keep the menu open while working in another app")
-                }
-                Spacer(minLength: 12)
-                // How Save All is going, in the top bar, so the list doesn't move under
-                // the pointer.
-                if let saver { SaveWorkspaceBar(saver: saver, pause: pause, store: store) }
-            }.padding(.horizontal, 16).frame(height: 44)
-            Divider()
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -395,17 +373,25 @@ struct SessionPanel: View {
                             // heading over it.
                             statusBanner(banner)
                         } else {
-                            // Restart All and Pause All sit on the heading of what they
-                            // act on. Small grey, like the row buttons they apply to
-                            // every tab.
                             HStack(spacing: 6) {
                                 sectionTitle("Open Tabs", symbol: "macwindow")
+                                // Opens every recap, as each row's button opens its own.
+                                let recapIDs = model.openSessions.compactMap(SessionPanel.recapSessionID)
+                                if recapIDs.contains(where: { recaps.recap($0) != nil }) {
+                                    let allOpen = recaps.allOpen(recapIDs)
+                                    RecapButton(open: allOpen, help: allOpen ? "Hide all recaps" : "Show all recaps") {
+                                        withAnimation(.snappy(duration: 0.2)) { recaps.toggleAll(recapIDs) }
+                                    }.padding(.leading, -8)
+                                }
                                 Spacer(minLength: 0)
-                                openSessionsActions
-                            // More room around the heading and its two buttons.
+                                // Restart All and Save All act on the open tabs only, so they
+                                // sit on this heading, not over the whole window.
+                                AllActions(store: store, pause: pause, settings: settings, model: model, saver: saver ?? Self.idleSaver, commitSave: commitSave)
                             }.padding(.trailing, 10).frame(minHeight: SessionPanel.heading.tabsMinHeight)
                             .padding(.top, SessionPanel.heading.tabsTop).padding(.bottom, SessionPanel.heading.tabsBottom)
                             rows(model.openSessions, numbered: true)
+                                .padding(.vertical, 6)
+                                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
                         }
                         // Saved workspaces come after the sessions: what's open first,
                         // what's kept after.
@@ -416,89 +402,63 @@ struct SessionPanel: View {
                                 // One row, the autosave; it records each session's
                                 // paused state.
                                 sectionTitle("Saved Tabs", symbol: "square.stack").padding(.bottom, SessionPanel.heading.titleBottom)
-                                let hasSaved = model.shownRestores.contains { $0.source == .saved }
+                                VStack(alignment: .leading, spacing: 2) {
+                                let hasSaved = model.shownRestores.contains { $0.source.isSaved }
                                 // The tabs open now lead when they're the save, or hold
                                 // saved tabs; an unfinished restore still comes first.
                                 let liveLeads = liveRow.map { ($0.saved || hasSavedInPlace) && !hasSaved && !$0.warning } ?? false
                                     && !model.shownRestores.contains(where: \.needsRecovery)
                                 if liveLeads, let liveRow { liveCard(liveRow, secondary: false) }
                                 ForEach(model.shownRestores, id: \.source) { offer in
-                                    RestoreRow(offer: offer, blocked: model.restoreRunning && !offer.running,
-                                               secondary: offer.source == .autosaved && (hasSaved || liveLeads),
-                                               restore: { restoreWorkspace(offer.source) },
-                                               dismiss: { dismissRestore(offer.source) },
-                                               continueRestore: { continueRestore(offer.source) },
-                                               openGhostty: { openGhostty(offer.source) }, delete: deleteSaved)
+                                    SavingStatus(saver: saver ?? Self.idleSaver, pause: pause, source: offer.source) { saving in
+                                        RestoreRow(offer: offer, blocked: model.restoreRunning && !offer.running,
+                                                   secondary: offer.source == .autosaved && (hasSaved || liveLeads),
+                                                   saving: saving,
+                                                   restore: { restoreWorkspace(offer.source) },
+                                                   dismiss: { dismissRestore(offer.source) },
+                                                   continueRestore: { continueRestore(offer.source) },
+                                                   openGhostty: { openGhostty(offer.source) }, delete: { deleteSaved(offer.source) },
+                                                   rename: offer.source.isSaved ? { renameSet(offer.source, $0) } : nil,
+                                                   recaps: recaps, restoreTab: { restoreTab(offer.source, $0) },
+                                                   restoreInPlace: inPlace(offer))
+                                    }
                                 }
                                 if !liveLeads, let liveRow { liveCard(liveRow, secondary: !liveRow.saved && hasSaved) }
                                 if !alone.isEmpty { rows(alone, numbered: false).padding(.top, 6) }
+                                }
                             }
                             // 16 below the tabs; the Ghostty box brings 6 of its own.
-                            .padding(.top, SessionPanel.banner(store.inventory) == nil ? SessionPanel.heading.sectionGap : SessionPanel.heading.sectionGap - 6)
+                            .padding(.top, (SessionPanel.banner(store.inventory) == nil ? SessionPanel.heading.sectionGap : SessionPanel.heading.sectionGap - 6) + 10)
                         }
                         if let error = store.actionError { message(error) }
                     }
                     // Room to breathe.
-                    .padding(.horizontal, 6).padding(.vertical, 8)
-                    .background(GeometryReader { geometry in
-                        Color.clear.preference(key: ListHeight.self, value: geometry.size.height)
-                    })
+                    .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // Its height, so the window can end where the list does.
+                    .background(GeometryReader { Color.clear.preference(key: ListHeight.self, value: $0.size.height) })
                 }
-                .frame(height: min(model.maximumListHeight, listHeight))
-                .onPreferenceChange(ListHeight.self) { height in
-                    guard height > 0 else { return }
-                    listHeight = height
-                    resize(min(model.maximumListHeight, height) + 86)
-                }
+                .onPreferenceChange(ListHeight.self) { if $0 > 0 { fit($0) } }
                 .onChange(of: model.selectedID) { id in if let id { proxy.scrollTo(id) } }
             }
-            Divider()
-            HStack {
-                Button(action: showSettings) { Label("Settings…", systemImage: "gearshape") }
-                    .keyboardShortcut(",", modifiers: .command)
-                // Settings… and Quit only: the autosave lives in its own row under Saved
-                // workspaces.
-                Spacer()
-                Button("Quit", action: quit).keyboardShortcut("q", modifiers: .command)
-                    .disabled(pause.hasWork || model.restoreRunning)
-            }.buttonStyle(.borderless).font(.system(size: 12))
-                .padding(.horizontal, 16).frame(height: 40)
         }
-        .frame(width: sessionPanelWidth)
-        .background(offscreenBackdrop ? Color(nsColor: .windowBackgroundColor) : .clear)
-        .clipShape(RoundedRectangle(cornerRadius: 11))
+        .frame(minWidth: sessionWindowMinWidth, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .textBackgroundColor))
     }
 
-    private var canRestartAll: Bool {
-        guard store.error == nil, !pause.batchInProgress else { return false }
-        if let saver, case .pausing = saver.phase { return false }
-        return model.sessions.contains { pause.canRestart($0) || pause.canRestartRemote($0) }
-    }
-
-    @ViewBuilder private var openSessionsActions: some View {
-        HStack(spacing: 6) {
-            Button { pause.restartAll(model.sessions) } label: {
-                Label("Restart All", systemImage: SessionRowAction.restart.symbol).labelStyle(.titleAndIcon).imageScale(.small)
-            }
-            .modifier(ActionButtonStyling(role: .allGrey))
-            .disabled(!canRestartAll)
-            .hoverTip("Restart every agent tab when it’s idle")
-            .accessibilityLabel("Restart All")
-            // Always Save All, never a restore.
-            Button { commitSave() } label: {
-                Label("Save All", systemImage: SessionRowAction.pause.symbol).labelStyle(.titleAndIcon).imageScale(.small)
-            }
-            // Blue when it can act; grey, not a faded blue, when it can't.
-            .modifier(ActionButtonStyling(role: canSave ? .header : .allGrey))
-            .disabled(!canSave)
-            .hoverTip(model.restoreRunning ? "Restore All is still running" : "Save every tab and close its session. Restore All brings them back.")
-            .accessibilityLabel("Save All")
-        }
+    // A set whose tabs are the ones open, some saved in them: its Restore All brings those
+    // back where they are, as the open tabs' card did.
+    func inPlace(_ offer: RestoreOffer) -> (() -> Void)? {
+        guard offer.source.isSaved, offer.nothingToRestore, !offer.record.dismissed, hasSavedInPlace, canRestoreInPlace,
+              let open = model.autosave?.snapshot, open.sameTabs(as: offer.snapshot) else { return nil }
+        return { pause.resumeAll(model.sessions) }
     }
 
     private func liveCard(_ note: AutosaveNote, secondary: Bool) -> some View {
-        LiveAutosaveRow(note: note, secondary: secondary, canRestore: canRestoreInPlace,
-                        restore: { pause.resumeAll(model.sessions) })
+        SavingStatus(saver: saver ?? Self.idleSaver, pause: pause, source: nil) { saving in
+            LiveAutosaveRow(note: note, secondary: secondary, canRestore: canRestoreInPlace && saving == nil,
+                            saving: note.saved ? saving : nil, restore: { pause.resumeAll(model.sessions) }, recaps: recaps)
+        }
     }
 
     // Tabs saved and still open: Restore Tabs on their card brings each back
@@ -536,13 +496,6 @@ struct SessionPanel: View {
         }
     }
 
-    private var canSave: Bool {
-        guard let saver, store.error == nil, !pause.batchInProgress, !pause.restartInProgress, !model.restoreRunning,
-              store.inventory?.running == true, (store.inventory?.tabCount ?? 0) > 0 else { return false }
-        if case .pausing = saver.phase { return false }
-        return SessionPanel.canPauseAll(model.sessions, pause: pause, settings: settings)
-    }
-
     // Pause All needs something to pause: a running Claude session, or a joined tab,
     // since Pause All also disconnects those.
     static func canPauseAll(_ sessions: [PanelSession], pause: PauseCoordinator, settings: SettingsStore) -> Bool {
@@ -553,6 +506,7 @@ struct SessionPanel: View {
     // still open. "Today at 5:09 PM" is when the workspace last changed on disk; a
     // failing save says so instead, until the next write succeeds. Nothing before the
     // first save. `current` is the run being saved now (nil once Ghostty has closed).
+    static let autosaveName = "Autosave"
     static func autosaveNote(savedAt: TimeInterval?, error: Error?, current: WorkspaceSnapshot? = nil,
                              saved: SavedWorkspace? = nil, saving: Bool = false, calendar: Calendar = .current) -> AutosaveNote? {
         let counts = current.map { RestoreOffer.counts(tabs: $0.tabCount) }
@@ -565,13 +519,15 @@ struct SessionPanel: View {
             // What the save holds, not what's running now: reopened, the tabs are all
             // running again and the save is still whole. While it is being made, nothing
             // has failed to save yet.
-            return AutosaveNote(text: RestoreOffer.day(saved.savedAt, calendar: calendar), warning: false, help: nil,
+            return AutosaveNote(text: RestoreOffer.day(saved.shownAt, calendar: calendar), warning: false, help: nil,
                                 counts: saving ? counts : RestoreOffer.counts(saved.snapshot), live: true, saved: true,
-                                missed: !saving && RestoreOffer.missed(saved.snapshot) > 0)
+                                missed: !saving && RestoreOffer.missed(saved.snapshot) > 0, name: saved.displayName,
+                                snapshot: saved.snapshot)
         }
         guard let savedAt else { return nil }
         return AutosaveNote(text: RestoreOffer.day(savedAt, calendar: calendar), warning: false, help: nil,
-                            counts: counts, live: current != nil, blank: current.map { !$0.hasSomethingToReopen } ?? false)
+                            counts: counts, live: current != nil, blank: current.map { !$0.hasSomethingToReopen } ?? false,
+                            snapshot: current)
     }
 
     // Which kind of save a row is: Pause All's save is the main row, a filled pause in
@@ -625,6 +581,7 @@ struct SessionPanel: View {
         }
     }
     nonisolated(unsafe) static var heading = HeadingStyle.shipped
+    // The open tabs sit on a faint grey panel, apart from the saves.
     static var headingFont: Font { heading.font }
     @ViewBuilder private static func headingIcon(_ title: String) -> some View {
         let style = SessionPanel.heading
@@ -664,7 +621,16 @@ struct SessionPanel: View {
             open: { open(session) }, hover: { [model] inside in
                 if inside { model.hoveredID = session.id } else if model.hoveredID == session.id { model.hoveredID = nil }
             }, restoring: restoring(session),
-            restoreNote: session.present ? session.tab.terminals.first.flatMap { model.restoreNotes[$0.id] } : nil).id(session.id)
+            restoreNote: session.present ? session.tab.terminals.first.flatMap { model.restoreNotes[$0.id] } : nil,
+            recap: recaps.recap(Self.recapSessionID(session)), recapOpen: recaps.isOpen(Self.recapSessionID(session)),
+            toggleRecap: { if let id = Self.recapSessionID(session) { withAnimation(.snappy(duration: 0.2)) { recaps.toggle(id) } } }).id(session.id)
+    }
+
+    // The session whose recap a row shows: a Claude session open on this Mac. A saved
+    // tab, a remote one or a plain shell has none here.
+    static func recapSessionID(_ session: PanelSession) -> String? {
+        guard session.present, !session.saved else { return nil }
+        return session.tab.terminals.first { $0.provider == .claude && $0.remote == nil }?.sessionID
     }
 
     // A section's rows, a little apart, with an inset hairline between two rows (aligned
@@ -734,6 +700,10 @@ struct SessionPanelRow: View {
     var restoring: String? = nil
     // What Restore said about this tab (not wrapped up, unconfirmed, Codex).
     var restoreNote: String? = nil
+    // Claude Code's latest recap of this session; shown under the row while open.
+    var recap: Recap? = nil
+    var recapOpen = false
+    var toggleRecap: () -> Void = {}
     @ViewState private var hovered = false
     // Status at rest; the action takes its place under the pointer, on the
     // keyboard-selected row, and always when the row needs attention. The action is
@@ -851,6 +821,10 @@ struct SessionPanelRow: View {
                             Text(name).font(.system(size: 13, weight: .medium))
                                 .lineLimit(1).truncationMode(.middle)
                             statusMarkView.accessibilityHidden(true).offset(y: Self.statusMarkDrop)
+                            if recap != nil {
+                                Disclosure(open: recapOpen, help: recapOpen ? "Hide recap" : "Show recap", action: toggleRecap)
+                                    .padding(.leading, 2)
+                            }
                         }
                         // A plain shell's name is often its folder: said once.
                         if folder != name {
@@ -1019,6 +993,11 @@ struct SessionPanelRow: View {
                     }
                 }.frame(minWidth: 104, minHeight: 34, alignment: .trailing).fixedSize(horizontal: true, vertical: false)
             }.frame(minHeight: 34)
+            if let recap, recapOpen {
+                RecapBlock(recap: recap)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, SessionPanelRow.textInset).padding(.trailing, 12).padding(.bottom, 2)
+            }
             if let activity {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(activity).font(.system(size: 11))
@@ -1165,26 +1144,65 @@ struct LiveAutosaveRow: View {
     let note: AutosaveNote
     var secondary = false
     var canRestore = false
+    // Save All is writing this set now: "Saving 4 of 5…" instead of "Saved today at…".
+    var saving: String? = nil
     var restore: () -> Void = {}
-    private var help: String { canRestore ? "Restore these tabs in Ghostty" : SessionPanel.liveAutosaveHelp }
+    @ObservedObject var recaps: RecapStore = RecapStore(fixed: [:])
+    @ViewState private var namesShown = false
+    // Offscreen renders only: the set's tabs drawn opened.
+    nonisolated(unsafe) static var rendersNamesOpen = false
+    private var help: String {
+        saving != nil ? "Wait for Save All to finish" : canRestore ? "Restore these tabs in Ghostty" : SessionPanel.liveAutosaveHelp
+    }
+    // The set's tabs, as on any set's card; they're the ones open, so each one's Restore
+    // is off ("Already open").
+    private var setTabs: RestoreOffer? {
+        guard note.saved, !note.warning, let snapshot = note.snapshot else { return nil }
+        let tabs = snapshot.windows.flatMap(\.tabs)
+        let open = Set(tabs.compactMap { $0.conversation?.id }), joins = Set(tabs.compactMap { $0.rejoin?.command })
+        var offer = RestoreOffer(snapshot: snapshot, record: RestoreRecord(snapshot: snapshot.capturedAt,
+            plan: RestorePlan.make(snapshot, openConversations: open, openJoins: joins, folderExists: { _ in true }), now: 0))
+        offer.source = .saved
+        offer.openConversations = open
+        offer.openJoins = joins
+        return offer
+    }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
         HStack(spacing: 10) {
             SessionPanel.saveKindIcon(paused: note.saved)
             VStack(alignment: .leading, spacing: 3) {
                 // Which save and when lead, as on the offer rows.
-                Text(note.warning ? "Autosave" : RestoreOffer.headline(saved: note.saved, day: note.text))
-                    .font(.system(size: 13, weight: .medium)).lineLimit(1)
-                    .foregroundStyle(secondary ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+                HStack(spacing: 5) {
+                    let shown = namesShown || Self.rendersNamesOpen
+                    Text(note.warning || !note.saved ? SessionPanel.autosaveName
+                         : note.name ?? RestoreOffer.headline(saved: true, day: note.text))
+                        .font(.system(size: 13, weight: .medium)).lineLimit(1)
+                        .foregroundStyle(secondary ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+                    if setTabs != nil {
+                        Disclosure(open: shown, help: shown ? "Hide the saved tabs" : "Show the saved tabs") {
+                            withAnimation(.snappy(duration: 0.2)) { namesShown.toggle() }
+                        }
+                    }
+                }
                 // A warning keeps readable grey text, marked by an orange symbol.
+                if let saving {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini).accessibilityHidden(true)
+                        Text(saving).lineLimit(1)
+                    }.font(.system(size: 12)).foregroundStyle(.secondary)
+                } else {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     if note.warning || note.missed {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color(nsColor: .systemOrange)).accessibilityHidden(true)
                     }
-                    Text(note.warning ? note.text : note.counts ?? "")
+                    Text(note.warning ? note.text : !note.saved || note.name != nil
+                         ? RestoreOffer.headline(saved: true, day: note.text) + " · " + (note.counts ?? "") : note.counts ?? "")
                         .foregroundStyle(note.warning || secondary ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
                         .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 }.font(.system(size: note.warning ? 11 : 12)).hoverTip(note.help ?? "")
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
@@ -1204,6 +1222,10 @@ struct LiveAutosaveRow: View {
             .contentShape(Rectangle())
             .hoverTip(help)
         }
+        if namesShown || Self.rendersNamesOpen, let setTabs {
+            SavedTabRows(offer: setTabs, recaps: recaps, blocked: true).padding(.top, 4)
+        }
+        }
         .padding(.horizontal, 10).padding(.vertical, 10)
         .modifier(SaveCardModifier(main: note.saved))
     }
@@ -1213,17 +1235,45 @@ struct LiveAutosaveRow: View {
 // autosave ("Autosaved · Today at 9:55 AM"), shown under "Saved workspaces" until
 // resumed, dismissed or deleted. "Session" means one conversation; the tabs together are
 // a workspace.
+// Renaming a set on its card: what's typed, and why the last try was refused. Return and
+// clicking away commit alike; a refusal keeps the field and the draft, with the reason,
+// until it's fixed or Esc; nothing pulls focus back.
+struct NameEdit: Equatable {
+    var editing = false
+    var draft = ""
+    var problem: String? = nil
+    mutating func begin(_ name: String) { self = NameEdit(editing: true, draft: name) }
+    // `rename` gives nil when done (or nothing changed), else why not.
+    mutating func commit(_ rename: (String) -> String?) {
+        guard editing else { return }
+        if let problem = rename(draft) { self.problem = problem } else { self = NameEdit() }
+    }
+    mutating func cancel() { self = NameEdit() }
+    // Typing again clears the old reason.
+    mutating func typed() { problem = nil }
+}
+
 struct RestoreRow: View {
     let offer: RestoreOffer
     var blocked = false
     // The autosave shown under Pause All's save is the backup: its Reopen Tabs is grey,
     // so the save's blue one is the main way back.
     var secondary = false
+    // Save All is writing this set now: "Saving 4 of 5…" stands where "Saved today at…"
+    // would, and nothing on the card can be used until it's done.
+    var saving: String? = nil
     let restore: () -> Void
     let dismiss: () -> Void
     var continueRestore: () -> Void = {}
     var openGhostty: () -> Void = {}
     var delete: () -> Void = {}
+    // A set's name is renamed in place: click it, type, Return. Nil on the autosave. Gives
+    // back why not ("Name already used"), or nil when done.
+    var rename: ((String) -> String?)? = nil
+    @ViewState private var edit = NameEdit()
+    @FocusState private var nameFocused: Bool
+    // Offscreen renders only: draw the name being edited, with this problem under it.
+    nonisolated(unsafe) static var rendersRenameFor: (source: RestoreSource, draft: String, problem: String?)? = nil
     @ViewState private var confirmingDelete = false
     // Offscreen renders only: show the delete confirmation.
     var showsDeleteConfirmation = false
@@ -1233,9 +1283,24 @@ struct RestoreRow: View {
     @ViewState private var namesShown = false
     // Offscreen renders only: draw this save's list opened.
     nonisolated(unsafe) static var rendersNamesFor: RestoreSource? = nil
+    // A set leads with its name, then when it was saved and its counts; the autosave
+    // with when it was made, then its counts.
+    // Every card alike: a name, then when and how many. The autosave's name is Autosave.
+    private var title: String { saved ? (offer.name ?? offer.headline) : SessionPanel.autosaveName }
+    private var countsLine: String {
+        let counts = saved ? offer.counts : offer.autosaveCounts
+        // "Saved …" on every card, the autosave's too: its name already says Autosave.
+        return saved && offer.name == nil ? counts : RestoreOffer.headline(saved: true, day: offer.saidWhen) + " · " + counts
+    }
+    // The save's tabs, laid out as the open ones, each with its recap and Restore.
+    @ObservedObject var recaps: RecapStore = RecapStore(fixed: [:])
+    var restoreTab: (Int) -> Void = { _ in }
+    // Set when its tabs are open and some saved in place: Restore All brings those back.
+    var restoreInPlace: (() -> Void)? = nil
     private var showsNames: Bool { namesShown || Self.rendersNamesFor == offer.source }
-    private var windowTitles: [[String]] { offer.snapshot.windows.map { $0.tabs.map(\.title) } }
-    private var saved: Bool { offer.source == .saved }
+    // A Restore All hides the list; one tab's own Restore keeps it, its row turning.
+    private var listable: Bool { !offer.running || offer.restoringItem != nil }
+    private var saved: Bool { offer.source.isSaved }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1244,30 +1309,42 @@ struct RestoreRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     // Which save and when lead; the counts sit under them.
                     HStack(spacing: 5) {
-                        Text(offer.headline).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                        if !offer.running {
-                            Button { withAnimation(.snappy(duration: 0.2)) { namesShown.toggle() } } label: {
-                                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
-                                    .rotationEffect(.degrees(showsNames ? 90 : 0))
-                                    .frame(width: 16, height: 16).contentShape(Rectangle())
+                        if showsEditor {
+                            nameEditor
+                        } else if canRename {
+                            Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                                .contentShape(Rectangle())
+                                .onTapGesture { startRenaming() }
+                                .hoverTip("Click to rename")
+                        } else {
+                            Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                        }
+                        if listable, !showsEditor {
+                            Disclosure(open: showsNames, help: showsNames ? "Hide the saved tabs" : "Show the saved tabs") {
+                                withAnimation(.snappy(duration: 0.2)) { namesShown.toggle() }
                             }
-                            .buttonStyle(.plain).foregroundStyle(.secondary)
-                            .accessibilityLabel(showsNames ? "Hide tab names" : "Show tab names")
-                            .hoverTip(showsNames ? "Hide tab names" : "Show tab names")
                         }
                     }
                     .foregroundStyle(secondary ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
                     // The count in primary text, a size up from the grey line: whether
                     // the sessions were wrapped up matters. Orange mark when Pause All
                     // missed some.
+                    if showsEditor, let problem = edit.problem ?? Self.rendersRenameFor?.problem {
+                        Text(problem).font(.system(size: 11)).foregroundStyle(Color(nsColor: .systemRed))
+                    }
                     if offer.running {
                         Text(offer.progress).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                    } else {
+                    } else if let saving {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini).accessibilityHidden(true)
+                            Text(saving).lineLimit(1)
+                        }.font(.system(size: 12)).foregroundStyle(.secondary)
+                    } else if !countsLine.isEmpty {
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
                             if offer.missedSome {
                                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color(nsColor: .systemOrange)).accessibilityHidden(true)
                             }
-                            Text(saved ? offer.counts : offer.autosaveCounts).lineLimit(1).truncationMode(.tail)
+                            Text(countsLine).lineLimit(1).truncationMode(.tail)
                         }.font(.system(size: 12))
                         .foregroundStyle(secondary ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
                     }
@@ -1289,21 +1366,34 @@ struct RestoreRow: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .combine)
-                if let action { ZStack(alignment: .trailing) {
-                    Color.clear
-                    action
-                }.frame(width: 120, height: 34) }
+                .accessibilityElement(children: showsEditor ? .contain : .combine)
+                .accessibilityActions { if canRename { Button("Rename") { startRenaming() } } }
+                // A set can be deleted, right beside its Restore All; never the autosave,
+                // nor a set mid-restore.
+                HStack(spacing: 8) {
+                    if saved, saving == nil, offer.settled, !confirmingDelete {
+                        Button { confirmingDelete = true } label: {
+                            Image(systemName: "trash").font(.system(size: 12)).frame(width: 18, height: 18)
+                        }
+                        .modifier(ActionButtonStyling())
+                        .hoverTip("Delete this set")
+                        .accessibilityLabel("Delete " + (offer.name ?? "this set"))
+                    }
+                    if let action { ZStack(alignment: .trailing) {
+                        Color.clear
+                        action
+                    }.frame(width: 120, height: 34) }
+                }
             }
             // The list opens under the row's top line, so the icon and Reopen Tabs stay
             // where they were.
-            if showsNames, !offer.running {
-                TabNamesList(windows: windowTitles).padding(.leading, 30).padding(.top, 2)
+            if showsNames, listable {
+                SavedTabRows(offer: offer, recaps: recaps, blocked: blocked || saving != nil, restore: restoreTab).padding(.top, 4)
             }
             if confirmingDelete || showsDeleteConfirmation {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Delete these saved tabs?").font(.system(size: 13, weight: .semibold))
-                    Text("Removes them from this list only. The sessions stay in Claude.")
+                    Text("Delete " + (offer.name ?? "these saved tabs") + "?").font(.system(size: 13, weight: .semibold))
+                    Text("Removes this set from the list. The sessions stay in Claude.")
                         .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Spacer()
@@ -1314,8 +1404,34 @@ struct RestoreRow: View {
             }
         }
         .padding(.horizontal, 10).padding(.vertical, 10)
-        .modifier(SaveCardModifier(main: offer.source == .saved))
+        .modifier(SaveCardModifier(main: offer.source.isSaved))
+
     }
+
+    // Renaming: only a set, and only while nothing is happening to it.
+    private var canRename: Bool { saved && rename != nil && saving == nil && offer.settled && !offer.launching }
+    private var showsEditor: Bool { (edit.editing && canRename) || Self.rendersRenameFor?.source == offer.source }
+    private var nameEditor: some View {
+        TextField("Name", text: Self.rendersRenameFor?.source == offer.source
+                  ? .constant(Self.rendersRenameFor!.draft) : $edit.draft)
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 13, weight: .medium))
+            .frame(maxWidth: 240)
+            .focused($nameFocused)
+            // Return and clicking elsewhere both commit, the same way: a refusal stays on
+            // screen with the name as typed, to fix or Esc.
+            .onSubmit { commitName() }
+            .onExitCommand { edit.cancel(); nameFocused = false }
+            .onChange(of: nameFocused) { focused in if !focused { commitName() } }
+            .onChange(of: edit.draft) { _ in edit.typed() }
+            .accessibilityLabel("Set name")
+    }
+    private func startRenaming() {
+        guard canRename else { return }
+        edit.begin(title)
+        DispatchQueue.main.async { nameFocused = true }
+    }
+    private func commitName() { if let rename { edit.commit(rename) } }
 
     // One button for what can be done next; none when only Dismiss is safe.
     private var action: AnyView? {
@@ -1331,6 +1447,17 @@ struct RestoreRow: View {
                 .disabled(blocked))
         }
         if offer.stopped { return nil }
+        if offer.nothingToRestore, let restoreInPlace {
+            return AnyView(button("Restore All", SessionRowAction.resume.symbol, help: "Restore these tabs in Ghostty", perform: restoreInPlace)
+                .disabled(blocked).accessibilityLabel("Restore All, " + offer.summary))
+        }
+        if offer.nothingToRestore {
+            // The same disabled Restore All as the open tabs' card when all are running.
+            return AnyView(ZStack(alignment: .trailing) {
+                Button {} label: { Label("Restore All", systemImage: SessionRowAction.resume.symbol).labelStyle(.titleAndIcon).imageScale(.small) }
+                    .modifier(ActionButtonStyling(role: .allGrey)).disabled(true).allowsHitTesting(false)
+            }.contentShape(Rectangle()).hoverTip(offer.nothingToRestoreReason).accessibilityLabel("Restore All, unavailable: " + offer.nothingToRestoreReason))
+        }
         if offer.ghosttyClosed {
             // One click with Ghostty closed: it opens Ghostty, then resumes.
             return AnyView(button("Restore All", SessionRowAction.resume.symbol,
@@ -1340,20 +1467,149 @@ struct RestoreRow: View {
         }
         // Resume All, as in the header.
         return AnyView(button("Restore All", SessionRowAction.resume.symbol,
-                              help: blocked ? "Wait for the other Restore All to finish"
+                              help: saving != nil ? "Wait for Save All to finish"
+                                : blocked ? "Wait for the other Restore All to finish"
                                 : "Restore these tabs in Ghostty", perform: restore)
-            .disabled(blocked)
+            .disabled(blocked || saving != nil)
             .accessibilityLabel("Restore All, " + offer.summary))
     }
 
     private func button(_ title: String, _ symbol: String, help: String, perform: @escaping () -> Void) -> some View {
         Button(action: perform) { Label(title, systemImage: symbol).labelStyle(.titleAndIcon).imageScale(.small) }
-            .modifier(ActionButtonStyling(role: blocked || secondary ? .allGrey : .restore)).hoverTip(help)
+            .modifier(ActionButtonStyling(role: blocked || secondary || saving != nil ? .allGrey : .restore)).hoverTip(help)
     }
 }
 
 // In the top bar during and after Save All: how it went. "Safe to quit Ghostty" only
 // when nothing is still running and the autosave is being kept.
+// Restart All and Save All, on the Open Tabs heading: they act on every open tab.
+struct AllActions: View {
+    @ObservedObject var store: SessionStore
+    @ObservedObject var pause: PauseCoordinator
+    @ObservedObject var settings: SettingsStore
+    @ObservedObject var model: SessionPanelModel
+    @ObservedObject var saver: WorkspaceSaver
+    var commitSave: (String) -> Void
+    static let outcomeWidth: CGFloat = 220
+
+    var body: some View { buttons }
+
+    var canRestartAll: Bool { Self.canRestartAll(store: store, pause: pause, model: model, saver: saver) }
+    static func canRestartAll(store: SessionStore, pause: PauseCoordinator, model: SessionPanelModel, saver: WorkspaceSaver) -> Bool {
+        guard store.error == nil, !pause.batchInProgress else { return false }
+        if case .pausing = saver.phase { return false }
+        return model.sessions.contains { pause.canRestart($0) || pause.canRestartRemote($0) }
+    }
+    static let restartHelp = "Restart every agent tab when it’s idle"
+    static func saveHelp(_ model: SessionPanelModel) -> String {
+        model.restoreRunning ? "Restore All is still running" : "Save every tab and close its session. Restore All brings them back."
+    }
+
+    private var buttons: some View {
+        HStack(spacing: 6) {
+            Button { pause.restartAll(model.sessions) } label: {
+                Label("Restart All", systemImage: SessionRowAction.restart.symbol).labelStyle(.titleAndIcon).imageScale(.small)
+            }
+            .modifier(ActionButtonStyling(role: .allGrey))
+            .disabled(!canRestartAll)
+            .hoverTip(Self.restartHelp)
+            .accessibilityLabel("Restart All")
+            // Always Save All, never a restore.
+            Button { model.namingSave = true } label: {
+                Label("Save All", systemImage: SessionRowAction.pause.symbol).labelStyle(.titleAndIcon).imageScale(.small)
+            }
+            // Which set it saves into, named before anything is saved.
+            .popover(isPresented: $model.namingSave, arrowEdge: .bottom) {
+                SaveNameBox(saver: saver, save: { name in model.namingSave = false; commitSave(name) },
+                            cancel: { model.namingSave = false })
+            }
+            // Blue when it can act; grey, not a faded blue, when it can't.
+            .modifier(ActionButtonStyling(role: canSave ? .header : .allGrey))
+            .disabled(!canSave)
+            .hoverTip(Self.saveHelp(model))
+            .accessibilityLabel("Save All")
+        }
+    }
+
+    var canSave: Bool { Self.canSave(store: store, pause: pause, settings: settings, model: model, saver: saver) }
+    static func canSave(store: SessionStore, pause: PauseCoordinator, settings: SettingsStore, model: SessionPanelModel, saver: WorkspaceSaver) -> Bool {
+        guard store.error == nil, !pause.batchInProgress, !pause.restartInProgress, !model.restoreRunning,
+              store.inventory?.running == true, (store.inventory?.tabCount ?? 0) > 0 else { return false }
+        if case .pausing = saver.phase { return false }
+        return SessionPanel.canPauseAll(model.sessions, pause: pause, settings: settings)
+    }
+
+}
+
+// Save All's outcome in the toolbar: two lines at most, in a fixed width, so the toolbar
+// keeps its size; nothing at all when there's no outcome.
+struct SaveOutcome: View {
+    @ObservedObject var saver: WorkspaceSaver
+    @ObservedObject var pause: PauseCoordinator
+    @ObservedObject var store: SessionStore
+    var body: some View {
+        if saver.phase != nil {
+            SaveWorkspaceBar(saver: saver, pause: pause, store: store).frame(width: AllActions.outcomeWidth, alignment: .trailing)
+        } else {
+            Color.clear.frame(width: 1, height: 1)
+        }
+    }
+}
+
+// While Save All writes a set, that set's card shows the count the toolbar shows. No
+// source: the card of the open tabs, which are the set being written whenever they're a set.
+struct SavingStatus<Content: View>: View {
+    @ObservedObject var saver: WorkspaceSaver
+    @ObservedObject var pause: PauseCoordinator
+    let source: RestoreSource?
+    let content: (String?) -> Content
+    var body: some View { content(Self.text(saver: saver, pause: pause, source: source)) }
+    static func text(saver: WorkspaceSaver, pause: PauseCoordinator, source: RestoreSource?) -> String? {
+        guard case .pausing = saver.phase, let id = saver.savingSetID, source.map({ $0 == .set(id) }) ?? true else { return nil }
+        return WorkspaceSaver.status(saver.phase!, stillRunning: nil,
+                                     remaining: pause.queued.count + (pause.busy.isEmpty ? 0 : 1), autosaveFailing: false)
+    }
+}
+
+// Save All's name box: the set's name, filled in with the last set's (Workspace 1 the first
+// time), so Return saves as before; under it, what saving will do: replace that set, or
+// make a new one.
+struct SaveNameBox: View {
+    @ObservedObject var saver: WorkspaceSaver
+    let save: (String) -> Void
+    let cancel: () -> Void
+    // What it starts with; the last set's name unless given (renders).
+    var initialName: String? = nil
+    @ViewState private var name = ""
+    @ViewState private var started = false
+
+    static func outcome(_ target: (id: String, name: String, replaces: SavedWorkspace?)) -> String {
+        guard !target.name.isEmpty else { return "" }
+        guard let old = target.replaces else { return "Saves a new set" }
+        let tabs = old.snapshot.windows.reduce(0) { $0 + $1.tabs.count }
+        return "Replaces " + old.displayName + ", saved " + RestoreOffer.lowered(RestoreOffer.day(old.shownAt))
+            + " · " + RestoreOffer.counts(tabs: tabs)
+    }
+
+    var body: some View {
+        let target = saver.target(name)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Save all tabs as").font(.system(size: 13, weight: .semibold))
+            TextField("Name", text: $name).textFieldStyle(.roundedBorder).frame(width: 280)
+                .onSubmit { if !target.name.isEmpty { save(name) } }
+            Text(Self.outcome(target)).font(.system(size: 11)).foregroundStyle(.secondary)
+                .frame(width: 280, alignment: .leading).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Button("Save All") { save(name) }.keyboardShortcut(.defaultAction).disabled(target.name.isEmpty)
+            }
+        }
+        .padding(16)
+        .onAppear { if !started { started = true; name = initialName ?? saver.store.suggestedName } }
+    }
+}
+
 struct SaveWorkspaceBar: View {
     @ObservedObject var saver: WorkspaceSaver
     @ObservedObject var pause: PauseCoordinator
@@ -1502,69 +1758,36 @@ extension View {
     }
 }
 
-@MainActor
-final class MenuPanelWindow: NSPanel {
+// The window's keys: ⌘1–9 open that tab in Ghostty, the arrows move through the rows and
+// Return opens the selected one. Settings (⌘,) and Quit (⌘Q) are the app menu's.
+final class SessionWindow: NSWindow {
     var handleKey: ((NSEvent) -> Bool)?
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
+    // Keys typed into a text field (a set's name) are the field's: Return renames, not opens.
+    private var typing: Bool { firstResponder is NSText }
     override func keyDown(with event: NSEvent) {
-        if handleKey?(event) != true { super.keyDown(with: event) }
+        if typing || handleKey?(event) != true { super.keyDown(with: event) }
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if handleKey?(event) == true { return true }
+        if !typing, handleKey?(event) == true { return true }
         return super.performKeyEquivalent(with: event)
     }
 }
 
-// When the menu may be shown at its size. A menu whose content hasn't measured itself
-// yet is laid out invisibly first and shown once it has (or after a short wait, at
-// whatever size it has then); a size reported while it is open is applied on the next
-// turn of the run loop, never inside SwiftUI's own layout pass.
-struct PanelReveal: Equatable {
-    enum Step: Equatable { case show(CGFloat), layOutHidden, reveal(CGFloat), resize(CGFloat), none }
-    private(set) var measured: CGFloat?
-    private(set) var waiting = false
-
-    mutating func open() -> Step {
-        if let measured { return .show(measured) }
-        waiting = true
-        return .layOutHidden
-    }
-    mutating func measure(_ height: CGFloat) -> Step {
-        guard height > 0 else { return .none }
-        measured = height
-        if waiting { waiting = false; return .reveal(height) }
-        return .resize(height)
-    }
-    // The wait ran out with no size: show it as it is.
-    mutating func timeout() -> Step {
-        guard waiting else { return .none }
-        waiting = false
-        return .reveal(measured ?? 0)
-    }
-    mutating func close() { waiting = false }
-
-    // Top-anchored under the menu-bar icon, kept on screen.
-    static func frame(height: CGFloat, width: CGFloat, anchor: NSRect, visible: NSRect) -> NSRect {
-        let x = min(max(anchor.maxX - width, visible.minX + 8), visible.maxX - width - 8)
-        return NSRect(x: x, y: max(visible.minY + 8, anchor.minY - height - 5), width: width, height: height)
-    }
-}
-
+// Intermission's window: every Ghostty tab and the saves, opened from the menu-bar icon
+// or the keyboard shortcut. An ordinary window: it resizes, scrolls, sits in the Dock and
+// ⌘Tab while open (AppWindows), and closing it leaves the menu-bar icon.
 @MainActor
-final class SessionPanelController: NSObject {
+final class SessionPanelController: NSObject, NSWindowDelegate, NSToolbarDelegate {
     let model = SessionPanelModel()
     private let store: SessionStore
     private let pause: PauseCoordinator
     private let settings: SettingsStore
-    private var panel: MenuPanelWindow?
-    private var globalClick: Any?
-    private var localClick: Any?
-    private var resignObserver: NSObjectProtocol?
-    private var anchor: NSRect = .zero
-    var isVisible: Bool { panel?.isVisible == true && !prewarming }
-    var onSettings: (() -> Void)?
-    var onQuit: (() -> Void)?
+    private var window: SessionWindow?
+    private var occlusion: NSObjectProtocol?
+    // On screen and not covered: only then does the list follow every read.
+    var isVisible: Bool { model.visible }
+    // Told when the window opens or closes, so the menu-bar icon can show it.
+    var onOpenChanged: ((Bool) -> Void)?
     var restore: RestoreController?
     // The autosave line, read from the workspace store on open and on each update.
     var autosaveNote: () -> AutosaveNote? = { nil }
@@ -1572,10 +1795,10 @@ final class SessionPanelController: NSObject {
         let saver = WorkspaceSaver()
         // Read what's on disk first, so a stopped restore found after a
         // restart blocks saving over it too.
-        saver.replaceBlocked = { [weak self] in
+        saver.replaceBlocked = { [weak self] id in
             guard let self, let restore = self.restore else { return nil }
             restore.refresh(self.store.inventory)
-            return restore.savedRestoreUnresolved
+            return restore.unresolved(.set(id))
         }
         // A Resume, Resume All or single Pause ends the last Pause All's line.
         pause.onUserAction = { [weak saver] _ in saver?.endResult() }
@@ -1584,11 +1807,11 @@ final class SessionPanelController: NSObject {
 
     // Pause All: keep the workspace as it is at this moment, durably, then
     // pause every Claude conversation in it.
-    private func commitSave() {
+    private func commitSave(_ name: String) {
         let snapshot = WorkspaceSnapshot.capture(store.inventory, operations: pause.operations,
             ghosttyLaunchedAt: WorkspaceSnapshot.ghosttyLaunchDate(), now: Date().timeIntervalSince1970)
         let sessions = model.sessions
-        saver.save(snapshot: snapshot, pauseAll: { [weak self] done in
+        saver.save(snapshot: snapshot, named: name, pauseAll: { [weak self] done in
             guard let self else { return 0 }
             return self.pause.pauseAll(sessions, settings: self.settings, completion: done)
         }, operations: { [weak self] in self?.pause.operations ?? [:] },
@@ -1597,250 +1820,174 @@ final class SessionPanelController: NSObject {
         model.restores = restore?.offers ?? []
     }
 
+    let recaps = RecapStore()
+
     init(store: SessionStore, pause: PauseCoordinator, settings: SettingsStore) {
         self.store = store; self.pause = pause; self.settings = settings
     }
 
-    func toggle(relativeTo button: NSStatusBarButton) {
-        if isVisible { close(); return }
-        guard let parent = button.window else { return }
-        anchor = parent.convertToScreen(button.convert(button.bounds, to: nil))
-        let screen = parent.screen ?? NSScreen.main
-        model.maximumListHeight = max(100, min(660, (screen?.visibleFrame.height ?? 800) - 130))
+    var isOpen: Bool { window?.isVisible == true || window?.isMiniaturized == true }
+
+    // What the icon and the shortcut do: close the window when it's in front of you,
+    // otherwise bring it forward (opening it if need be).
+    enum Toggle: Equatable { case show, close }
+    static func toggle(open: Bool, inFront: Bool) -> Toggle { open && inFront ? .close : .show }
+
+    func toggle() {
+        let inFront = NSApp.isActive && window?.isKeyWindow == true && window?.isMiniaturized == false
+        switch Self.toggle(open: isOpen, inFront: inFront) {
+        case .close: window?.performClose(nil)
+        case .show: show()
+        }
+    }
+
+    func show() {
+        let window = makeWindowIfNeeded()
+        AppWindows.shared.show(window)
+        onOpenChanged?(true)
+    }
+
+    // The list as it is now: applied whenever the window comes on screen.
+    private func refreshAll() {
         model.update(store.inventory, operations: pause.operations, reset: true)
         restore?.refresh(store.inventory)
+        recaps.refresh(store.inventory, saved: restore?.savedSessionIDs ?? [])
         model.restores = restore?.offers ?? []
         model.restoreNotes = restore?.notes ?? [:]
         model.autosave = autosaveNote()
-        if prewarming { finishPrewarm() }
-        makePanelIfNeeded()
-        isOpen = true
-        model.visible = true
-        switch reveal.open() {
-        case .show(let height):
-            // Lay out what changed while it was closed before it is seen,
-            // and take the size that gives.
-            resize(height)
-            panel?.contentView?.layoutSubtreeIfNeeded()
-            if let changed = pendingHeight { pendingHeight = nil; apply(reveal.measure(changed)) }
-            panel?.makeKeyAndOrderFront(nil)
-        default:
-            // Never measured (clicked before the first read, or before the
-            // invisible layout finished): lay it out unseen, then show it.
-            guard let panel else { return }
-            panel.alphaValue = 0
-            panel.ignoresMouseEvents = true
-            resize(panel.frame.height)
-            panel.orderFrontRegardless()
-            panel.contentView?.layoutSubtreeIfNeeded()
-            panel.displayIfNeeded()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let self else { return }
-                self.apply(self.reveal.timeout())
-            }
-        }
-        store.startUpdates()
-        // A click on the menu-bar icon is left to the icon, which closes the open menu;
-        // caught here too, it would close the menu and the icon's own click reopen it.
-        // Matched by where the click lands, since the icon's window isn't always the
-        // event's.
-        globalClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            let point = NSEvent.mouseLocation
-            Task { @MainActor in
-                guard let self else { return }
-                if Self.clickDismisses(at: point, icon: self.anchor, inPanel: false, pinned: self.model.pinned) { self.close() }
-            }
-        }
-        localClick = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            if let self {
-                self.model.selectedID = nil
-                let inPanel = event.window === self.panel || (event.window != nil && event.window === button.window)
-                if Self.clickDismisses(at: NSEvent.mouseLocation, icon: self.anchor, inPanel: inPanel, pinned: self.model.pinned) { self.close() }
-            }
-            return event
-        }
-        resignObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in if self?.model.pinned == false { self?.close() } }
-        }
     }
 
-    /// Whether a mouse-down closes the open menu: anywhere but the menu and
-    /// its menu-bar icon (the icon toggles it itself), unless pinned.
-    static func clickDismisses(at point: NSPoint, icon: NSRect, inPanel: Bool, pinned: Bool) -> Bool {
-        !pinned && !inPanel && !icon.insetBy(dx: -2, dy: -2).contains(point)
+    private func setOnScreen(_ onScreen: Bool) {
+        guard onScreen != model.visible else { return }
+        if onScreen { refreshAll() }
+        model.visible = onScreen
+        if onScreen { store.startUpdates() } else { HoverTip.shared.hide(); store.stopUpdates() }
     }
 
-    static func roundedMask(radius: CGFloat) -> NSImage {
-        let edge = radius * 2 + 1
-        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
-            NSColor.black.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-            return true
-        }
-        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
-        image.resizingMode = .stretch
-        return image
-    }
-
-    private func makePanelIfNeeded() {
-        guard panel == nil else { return }
-        let panel = MenuPanelWindow(contentRect: NSRect(x: 0, y: 0, width: sessionPanelWidth, height: 200),
-            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isReleasedWhenClosed = false
-        panel.isFloatingPanel = true
-        panel.level = .popUpMenu
-        panel.hidesOnDeactivate = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        // Always drawn as the active window: pinned while another app is in front, macOS
-        // would otherwise turn the blue buttons white.
-        let hosting = NSHostingView(rootView: SessionPanel(store: store, pause: pause, settings: settings, model: model,
+    private func makeWindowIfNeeded() -> SessionWindow {
+        if let window { return window }
+        let window = SessionWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 700),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        // No name in the title bar: it's in the menu bar while the window is in front.
+        window.title = "Intermission"
+        window.titleVisibility = .hidden
+        window.minSize = NSSize(width: sessionWindowMinWidth, height: 200)
+        window.center()
+        window.setFrameAutosaveName("Intermission")
+        let toolbar = NSToolbar(identifier: "Intermission")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        window.toolbar = toolbar
+        window.toolbarStyle = .unified
+        window.contentView = NSHostingView(rootView: SessionPanel(store: store, pause: pause, settings: settings, model: model,
             open: { [weak self] in self?.open($0) },
-            showSettings: { [weak self] in self?.closeForSettings(); self?.onSettings?() },
-            quit: { [weak self] in self?.onQuit?() },
-            resize: { [weak self] in self?.measured($0) },
             restoreWorkspace: { [weak self] in self?.saver.endResult(); self?.restore?.restore($0) },
+            restoreTab: { [weak self] in self?.saver.endResult(); self?.restore?.restore($0, item: $1) },
             dismissRestore: { [weak self] in self?.restore?.dismiss($0) },
             continueRestore: { [weak self] in self?.restore?.continueAfterStop($0) },
             openGhostty: { [weak self] in self?.saver.endResult(); self?.restore?.openGhosttyAndResume($0) },
-            deleteSaved: { [weak self] in self?.restore?.deleteSaved() },
+            deleteSaved: { [weak self] in self?.restore?.delete($0) },
+            renameSet: { [weak self] source, name in
+                guard let self else { return nil }
+                // Save All finishes by writing the set it started from; renaming it meanwhile
+                // would be lost.
+                if self.saver.savingSetID == source.id { return "Save All is saving this set" }
+                return self.restore?.rename(source, to: name)
+            },
+            fit: { [weak self] in self?.listMeasured($0) },
             saver: saver,
-            commitSave: { [weak self] in self?.commitSave() })
-            .environment(\.controlActiveState, .key))
-        // The menu material is the window's own content view, rounded with a
-        // mask image: the documented setup. Kept active so it doesn't wash
-        // out when another app (Ghostty) becomes active while pinned.
-        let material = NSVisualEffectView()
-        material.material = .menu
-        material.blendingMode = .behindWindow
-        material.state = .active
-        material.maskImage = SessionPanelController.roundedMask(radius: 11)
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        material.addSubview(hosting)
-        NSLayoutConstraint.activate([
-            hosting.leadingAnchor.constraint(equalTo: material.leadingAnchor),
-            hosting.trailingAnchor.constraint(equalTo: material.trailingAnchor),
-            hosting.topAnchor.constraint(equalTo: material.topAnchor),
-            hosting.bottomAnchor.constraint(equalTo: material.bottomAnchor)])
-        panel.contentView = material
-        panel.handleKey = { [weak self] in self?.handleKey($0) ?? false }
-        self.panel = panel
-    }
-
-    // A menu built and sized while being shown for the first time comes out with its top
-    // cut off; later opens reuse an already laid-out menu and are fine. So lay it out
-    // once, invisibly and out of the way, as soon as the first session list arrives.
-    private var prewarming = false
-
-    func prewarm() {
-        guard panel == nil, store.inventory != nil else { return }
-        model.update(store.inventory, operations: pause.operations, reset: true)
-        makePanelIfNeeded()
-        guard let panel else { return }
-        prewarming = true
-        panel.alphaValue = 0
-        panel.ignoresMouseEvents = true
-        panel.orderFrontRegardless()
-        panel.contentView?.layoutSubtreeIfNeeded()
-        panel.displayIfNeeded()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            if self?.prewarming == true { self?.finishPrewarm() }
+            commitSave: { [weak self] in self?.commitSave($0) },
+            recaps: recaps))
+        window.delegate = self
+        window.handleKey = { [weak self] in self?.handleKey($0) ?? false }
+        // Following every read only while it can be seen: covered, minimized or
+        // closed, it waits, and catches up when it's back.
+        occlusion = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self, weak window] _ in
+            MainActor.assumeIsolated {
+                guard let self, let window else { return }
+                self.setOnScreen(window.isVisible && window.occlusionState.contains(.visible))
+            }
         }
+        self.window = window
+        return window
     }
 
-    private var reveal = PanelReveal()
-    // Set by toggle when it opens the menu, cleared by close.
-    private var isOpen = false
-    private var pendingHeight: CGFloat?
-
-    // The content's size, as SwiftUI reports it: applied on the next turn,
-    // outside SwiftUI's layout pass, latest size wins.
-    private func measured(_ height: CGFloat) {
-        let first = pendingHeight == nil
-        pendingHeight = height
+    // The window ends where the list does: as tall as the list and the title bar, up to
+    // the screen's height (then the list scrolls), its top edge kept in place. Only its
+    // width is the user's to drag. A height reported during SwiftUI's layout is applied
+    // on the next turn, the latest winning.
+    private var pendingListHeight: CGFloat?
+    private func listMeasured(_ height: CGFloat) {
+        let first = pendingListHeight == nil
+        pendingListHeight = height
         guard first else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, let height = self.pendingHeight else { return }
-            self.pendingHeight = nil
-            self.apply(self.reveal.measure(height))
+            guard let self, let height = self.pendingListHeight else { return }
+            self.pendingListHeight = nil
+            self.fitHeight(to: height)
         }
     }
 
-    private func apply(_ step: PanelReveal.Step) {
-        guard let panel else { return }
-        switch step {
-        case .resize(let height):
-            resize(height)
-        case .reveal(let height):
-            if height > 0 { resize(height) }
-            panel.contentView?.layoutSubtreeIfNeeded()
-            guard !prewarming, isOpen else { return }  // closed meanwhile, or only prewarming
-            panel.alphaValue = 1
-            panel.ignoresMouseEvents = false
-            panel.makeKeyAndOrderFront(nil)
-        case .show, .layOutHidden, .none:
-            break
-        }
+    static func fittedFrame(_ frame: NSRect, listHeight: CGFloat, chrome: CGFloat, visible: NSRect) -> NSRect {
+        let height = max(200, min(ceil(listHeight + chrome), visible.height))
+        var fitted = NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height)
+        if fitted.minY < visible.minY { fitted.origin.y = visible.minY }
+        if fitted.maxY > visible.maxY { fitted.origin.y = visible.maxY - height }
+        return fitted
     }
 
-    private func finishPrewarm() {
-        prewarming = false
-        panel?.orderOut(nil)
-        panel?.alphaValue = 1
-        panel?.ignoresMouseEvents = false
+    private func fitHeight(to listHeight: CGFloat) {
+        guard let window else { return }
+        let chrome = window.frame.height - window.contentLayoutRect.height
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
+        let frame = Self.fittedFrame(window.frame, listHeight: listHeight, chrome: chrome, visible: visible)
+        window.minSize = NSSize(width: sessionWindowMinWidth, height: frame.height)
+        window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: frame.height)
+        if frame != window.frame { window.setFrame(frame, display: true) }
     }
 
-    // Opening Settings closes the menu unless it is pinned. Returns whether it closed.
-    @discardableResult
-    func closeForSettings() -> Bool {
-        guard !model.pinned else { return false }
-        close()
-        return true
+    func windowWillClose(_ notification: Notification) {
+        setOnScreen(false)
+        model.selectedID = nil
+        onOpenChanged?(false)
     }
 
-    func close() {
-        HoverTip.shared.hide()
-        isOpen = false
-        model.visible = false
-        reveal.close()
-        panel?.orderOut(nil)
-        panel?.alphaValue = 1
-        panel?.ignoresMouseEvents = false
-        if let globalClick { NSEvent.removeMonitor(globalClick) }; globalClick = nil
-        if let localClick { NSEvent.removeMonitor(localClick) }; localClick = nil
-        if let resignObserver { NSWorkspace.shared.notificationCenter.removeObserver(resignObserver) }; resignObserver = nil
-        store.stopUpdates()
+    // The toolbar holds only how Save All is going, so the list never moves when it
+    // appears.
+    private static let outcomeItem = NSToolbarItem.Identifier("saveOutcome")
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { [.flexibleSpace, Self.outcomeItem] }
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarDefaultItemIdentifiers(toolbar) }
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard identifier == Self.outcomeItem else { return nil }
+        let item = NSToolbarItem(itemIdentifier: identifier)
+        item.view = NSHostingView(rootView: SaveOutcome(saver: saver, pause: pause, store: store))
+        item.isBordered = false
+        return item
     }
 
-    private func resize(_ height: CGFloat) {
-        guard let panel else { return }
-        let screen = NSScreen.screens.first { $0.frame.intersects(anchor) } ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 800)
-        panel.setFrame(PanelReveal.frame(height: height, width: sessionPanelWidth, anchor: anchor, visible: visible), display: true)
-    }
+    // The menu bar's Restart All and Save All: the heading's buttons, by the same rules,
+    // and only while the window is on screen, since the list is current only then.
+    var canRestartAll: Bool { isVisible && AllActions.canRestartAll(store: store, pause: pause, model: model, saver: saver) }
+    var canSaveAll: Bool { isVisible && AllActions.canSave(store: store, pause: pause, settings: settings, model: model, saver: saver) }
+    func restartAll() { if canRestartAll { pause.restartAll(model.sessions) } }
+    // ⌘S opens the same name box as the button.
+    func saveAll() { if canSaveAll { model.namingSave = true } }
 
     private func open(_ session: PanelSession) {
         guard session.present else { return }
-        store.open(session.tab, in: session.window) { [weak self] in
-            if self?.model.pinned == false { self?.close() }
-        }
+        store.open(session.tab, in: session.window) {}
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
-        if event.keyCode == 53 { close(); return true }
         if event.keyCode == 48 { model.selectedID = nil; return false }
-        if event.modifierFlags.contains(.command) {
-            if let number = Int(event.charactersIgnoringModifiers ?? ""), (1...9).contains(number), model.openSessions.indices.contains(number - 1) {
-                open(model.openSessions[number - 1]); return true
-            }
-            if event.charactersIgnoringModifiers == "," { close(); onSettings?(); return true }
-            if event.charactersIgnoringModifiers == "q" {
-                if !pause.hasWork, !model.restoreRunning { onQuit?() }
-                return true
-            }
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           let number = Int(event.charactersIgnoringModifiers ?? ""), (1...9).contains(number) {
+            if model.openSessions.indices.contains(number - 1) { open(model.openSessions[number - 1]) }
+            return true
         }
+        guard event.type == .keyDown, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         if event.keyCode == 125 || event.keyCode == 126 {
             model.moveSelection(event.keyCode == 125 ? 1 : -1); return true
         }
@@ -1851,28 +1998,238 @@ final class SessionPanelController: NSObject {
     }
 }
 
-// The tabs a save holds, one per line, numbered in muted grey as Ghostty
-// numbers them: from 1 in each window, a little space between windows.
-struct TabNamesList: View {
-    let windows: [[String]]
+// How a saved tab is named and placed, and whether its session was saved.
+enum SavedTab {
+    // The tab's name without Claude's activity mark, or the host already shown under it.
+    static func name(_ tab: WorkspaceSnapshot.Tab) -> String {
+        var name = tab.nameOverride ?? tab.title
+        if let first = name.unicodeScalars.first, ["✳", "◐", "◓", "◑", "◒", "·", "✻", "✶"].contains(String(first)),
+           name.dropFirst().first == " " { name = String(name.dropFirst(2)) }
+        if let host = tab.rejoin?.host, !host.isEmpty, name.hasSuffix(" on " + host), name.count > host.count + 4 {
+            name = String(name.dropLast(host.count + 4))
+        }
+        return name
+    }
+    static func place(_ tab: WorkspaceSnapshot.Tab) -> String {
+        if let host = tab.rejoin?.host, !host.isEmpty { return "on " + host }
+        let home = NSHomeDirectory()
+        return tab.cwd == home ? "~" : tab.cwd.hasPrefix(home + "/") ? "~" + tab.cwd.dropFirst(home.count) : tab.cwd
+    }
+    // Whether its session was saved: wrapped up and closed, or disconnected; or not,
+    // so it comes back from its last turn.
+    static func state(_ tab: WorkspaceSnapshot.Tab) -> (words: String, saved: Bool)? {
+        if let conversation = tab.conversation { return conversation.paused ? ("Saved", true) : ("Didn’t save", false) }
+        if tab.rejoin != nil { return tab.detached == true ? ("Disconnected", true) : ("Still connected", false) }
+        return nil
+    }
+}
+
+// A set's tabs laid out as the Open Tabs rows are: the Ghostty number where an open row has
+// its agent's mark, the icon, the name with its status and recap chevron, the folder or
+// "on host" under it, and its own Restore, off while the tab is open again.
+struct SavedTabRows: View {
+    let offer: RestoreOffer
+    @ObservedObject var recaps: RecapStore
+    // Another restore or a save is under way: no tab's Restore until it ends.
+    var blocked = false
+    var restore: (Int) -> Void = { _ in }
+    // Offscreen renders only: every recap opened.
+    nonisolated(unsafe) static var rendersRecapsOpen = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(windows.enumerated()), id: \.offset) { _, titles in
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text("\(index + 1)").monospacedDigit().foregroundStyle(.tertiary).frame(minWidth: 14, alignment: .trailing)
-                            Text(title).lineLimit(1).truncationMode(.middle)
-                        }.font(.system(size: 12))
+            ForEach(Array(offer.snapshot.windows.enumerated()), id: \.offset) { _, window in
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(window.tabs.enumerated()), id: \.offset) { index, tab in
+                        row(tab, number: index + 1)
+                        if index < window.tabs.count - 1 {
+                            Divider().padding(.leading, 10 + SessionPanelRow.textInset).padding(.trailing, 10)
+                        }
                     }
                 }
             }
         }
-        .accessibilityElement(children: .combine)
+    }
+
+    // Why its Restore is off, on hover; nil when it's on.
+    private func unavailable(_ tab: WorkspaceSnapshot.Tab) -> String? {
+        if offer.isOpen(tab) { return "Already open" }
+        if offer.running { return "Wait for the restore to finish" }
+        if blocked { return "Wait for the other save or restore to finish" }
+        if offer.ghosttyClosed { return "Open Ghostty first, or use Restore All" }
+        return offer.canRestore(tab) ? nil : "Use Restore All for this tab"
+    }
+
+    @ViewBuilder private func row(_ tab: WorkspaceSnapshot.Tab, number: Int) -> some View {
+        let agent = tab.conversation?.provider ?? tab.provider ?? tab.remoteAgent
+        let id = tab.conversation?.id
+        let shownRecap = recaps.recap(id)
+        let open = shownRecap != nil && (Self.rendersRecapsOpen || recaps.isOpen(id))
+        // An autosave never wrapped anything up: it marks only a tab saved by its own Save
+        // before Ghostty closed, never "didn't save", as its counts say nothing of it.
+        let state = SavedTab.state(tab).flatMap { offer.source.isSaved || $0.saved ? $0 : nil }
+        let item = offer.item(for: tab)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Text("\(number)").font(.system(size: 12)).monospacedDigit().foregroundStyle(.tertiary)
+                        .frame(width: SessionPanelRow.dotColumn).accessibilityLabel("Tab \(number)")
+                    ZStack(alignment: .bottomTrailing) {
+                        if let agent {
+                            Image(nsImage: agent.menuImage ?? AgentProvider.emptyMenuImage).resizable().scaledToFit().frame(width: 20, height: 20)
+                            if tab.rejoin != nil { SessionPanelRow.remoteBadge.offset(x: 3, y: 3) }
+                        } else if tab.rejoin != nil {
+                            Image(systemName: "network").font(.system(size: 14)).foregroundStyle(.secondary).frame(width: 20, height: 20)
+                        } else {
+                            Image(nsImage: AgentProvider.emptyMenuImage).resizable().scaledToFit().frame(width: 20, height: 20)
+                        }
+                    }.frame(width: 20, height: 20).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(SavedTab.name(tab)).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                        if let state {
+                            Group {
+                                if state.saved { SessionPanelRow.pausedDot }
+                                else { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10)).foregroundStyle(Color(nsColor: .systemOrange)) }
+                            }.offset(y: SessionPanelRow.statusMarkDrop).hoverTip(state.words).accessibilityLabel(state.words)
+                        }
+                        if shownRecap != nil, let id {
+                            Disclosure(open: open, help: open ? "Hide recap" : "Show recap") {
+                                withAnimation(.snappy(duration: 0.2)) { recaps.toggle(id) }
+                            }.padding(.leading, 2)
+                        }
+                    }
+                    Text(SavedTab.place(tab)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                // Only a tab with a session, here or remote, has a Restore of its own;
+                // a plain shell comes back with Restore All.
+                if tab.conversation != nil || tab.rejoin != nil {
+                    if let item, offer.running, offer.restoringItem == item {
+                        ProgressView().controlSize(.small).frame(width: 34, height: 22).accessibilityLabel("Restoring " + SavedTab.name(tab))
+                    } else {
+                        let reason = unavailable(tab)
+                        // A disabled button shows no tooltip, so its container carries it.
+                        ZStack {
+                            Button { if let item { restore(item) } } label: {
+                                Image(systemName: SessionRowAction.resume.symbol).font(.system(size: 12)).frame(width: 18, height: 18)
+                            }
+                            .modifier(ActionButtonStyling())
+                            .disabled(reason != nil)
+                            .allowsHitTesting(reason == nil)
+                            .accessibilityLabel("Restore " + SavedTab.name(tab))
+                            .accessibilityHint(reason ?? "")
+                        }.hoverTip(reason ?? "Restore this tab")
+                    }
+                }
+            }.frame(minHeight: 34)
+            if let shownRecap, open {
+                RecapBlock(recap: shownRecap).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, SessionPanelRow.textInset).padding(.trailing, 12).padding(.bottom, 2)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 9)
+        .accessibilityElement(children: .contain)
     }
 }
+
 
 struct SaveCardModifier: ViewModifier {
     let main: Bool
     func body(content: Content) -> some View { SessionPanel.saveCard(main: main, content) }
+}
+
+
+// The small button that opens a recap: on a row, after its status dot, and on the Open
+// Tabs heading for all of them. The chevron turns down while open.
+// One thing opened in place: a row's recap, or a saved card's list of tabs. A plain
+// disclosure chevron, no border, right after the name (on a row, after its status dot).
+// The bordered chevron button is only "all": on the Open Tabs heading,
+// where it opens every recap.
+struct Disclosure: View {
+    let open: Bool
+    let help: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            // The glyph is small; what takes the click is 24 pt square (the
+            // Mac's 20 pt minimum), laid out in 16 so the row doesn't move.
+            Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 24, height: 24).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).padding(-4).hoverTip(help).accessibilityLabel(help)
+    }
+}
+
+struct RecapButton: View {
+    let open: Bool
+    let help: String
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.right").font(.system(size: 11, weight: .medium)).frame(width: 14, height: 14)
+                .rotationEffect(.degrees(open ? 90 : 0))
+        }
+        .modifier(ActionButtonStyling())
+        .hoverTip(help)
+        .accessibilityLabel(help)
+    }
+}
+
+// A recap under its row: set off by a thin rule, like a quotation, with its age after
+// it. Three lines at most; the whole of it on hover. The age follows the text on its
+// line; when the text is cut short, it stays, beside the last line.
+struct RecapBlock: View {
+    let recap: Recap
+    @ViewState private var fullHeight: CGFloat = 0
+    @ViewState private var threeLines: CGFloat = .infinity
+
+    private var inline: Text {
+        Text(recap.text).foregroundColor(.primary.opacity(0.82)) + Text("  " + recap.age()).foregroundColor(.secondary)
+    }
+    // Whether the text and its age fit in three lines, from the two measured below.
+    static func fits(full: CGFloat, threeLines: CGFloat) -> Bool { full <= threeLines + 1 }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            RoundedRectangle(cornerRadius: 1).fill(Color(nsColor: .tertiaryLabelColor)).frame(width: 2)
+                .accessibilityHidden(true)
+            Group {
+                if Self.fits(full: fullHeight, threeLines: threeLines) {
+                    inline.fixedSize(horizontal: false, vertical: true)
+                } else {
+                    HStack(alignment: .lastTextBaseline, spacing: 6) {
+                        Text(recap.text).foregroundColor(.primary.opacity(0.82))
+                            .lineLimit(3).truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
+                        Text(recap.age()).foregroundColor(.secondary).fixedSize()
+                    }
+                }
+            }
+            .font(.system(size: 12)).lineSpacing(2)
+            // Measured unseen at the same width: the whole recap, and three lines of it.
+            .background(GeometryReader { geometry in
+                ZStack {
+                    inline.fixedSize(horizontal: false, vertical: true)
+                        .background(GeometryReader { Color.clear.preference(key: RecapFull.self, value: $0.size.height) })
+                    Text("A\nB\nC").fixedSize(horizontal: false, vertical: true)
+                        .background(GeometryReader { Color.clear.preference(key: RecapThree.self, value: $0.size.height) })
+                }
+                .font(.system(size: 12)).lineSpacing(2)
+                .frame(width: geometry.size.width).hidden()
+            })
+            .onPreferenceChange(RecapFull.self) { fullHeight = $0 }
+            .onPreferenceChange(RecapThree.self) { threeLines = $0 }
+            .hoverTip(recap.text + "\n" + recap.age())
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Recap, " + recap.age() + ": " + recap.text)
+    }
+}
+private struct RecapFull: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+private struct RecapThree: PreferenceKey {
+    static var defaultValue: CGFloat = .infinity
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = min(value, nextValue()) }
 }

@@ -2,7 +2,7 @@ import AppKit
 import Combine
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private let store = SessionStore()
     private let settings = SettingsStore()
     private let settingsWindow = SettingsWindow()
@@ -13,6 +13,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var observation: AnyCancellable?
     private var quitRequests: NSObjectProtocol?
+    private let hotKey = GlobalHotKey()
+    private var shortcutChanges: AnyCancellable?
+    private var recordingShortcut: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installApplicationMenu()
@@ -23,15 +26,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.setAccessibilityLabel("Intermission")
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
-        panel.onSettings = { [weak self] in self?.showSettings() }
-        panel.onQuit = { [weak self] in self?.quit() }
+        // The icon shows pressed while the window is open.
+        panel.onOpenChanged = { [weak self] open in
+            DispatchQueue.main.async { self?.statusItem.button?.highlight(open) }
+        }
+        // The shortcut opens and closes the window from any app; changed in Settings, it
+        // takes effect at once, and is let go while Settings records new keys.
+        hotKey.action = { [weak self] in self?.togglePanel() }
+        shortcutChanges = settings.$value.map(\.effectiveMenuShortcut).removeDuplicates().sink { [weak self] shortcut in
+            guard let self else { return }
+            HotKeyState.shared.refused = !self.hotKey.register(shortcut)
+        }
+        recordingShortcut = NotificationCenter.default.addObserver(forName: .intermissionRecordingShortcut, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if note.object as? Bool == true { self.hotKey.unregister() }
+                else { HotKeyState.shared.refused = !self.hotKey.register(self.settings.value.effectiveMenuShortcut) }
+            }
+        }
         quitRequests = QuitRequest.listen(work: { [weak self] in self?.workUnderWay }, quit: { NSApplication.shared.terminate(nil) })
         panel.restore = restore
         panel.saver.autosaveFailing = { [weak self] in self?.workspace.savingFailed ?? false }
         panel.autosaveNote = { [weak self] in
             guard let self else { return nil }
             return SessionPanel.autosaveNote(savedAt: self.workspace.lastSavedAt, error: self.workspace.lastSaveError,
-                                             current: self.workspace.current, saved: self.panel.saver.store.current,
+                                             current: self.workspace.current,
                                              saving: self.panel.saver.saving)
         }
         restore.onChange = { [weak self] in
@@ -40,10 +59,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.panel.model.restoreNotes = self.restore.notes
         }
         observation = store.$inventory.combineLatest(pause.$operations).sink { [weak self] inventory, operations in
-            // Only the open menu follows updates. The background refresh keeps the store
-            // current while it's closed; updating the hidden panel would re-measure and
-            // move it offscreen, so it would open cut off at the top. Opening applies the
-            // latest list (toggle).
+            // Only the window on screen follows updates. The background refresh keeps the
+            // store current while it's hidden; coming back on screen applies the latest list.
             guard let self else { return }
             // Every real read updates Intermission's save of the workspace.
             // No read yet (nil) says nothing about Ghostty, so it's skipped.
@@ -63,10 +80,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                      windows: inventory.map(\.windows.count))
             // A Resume All clicked while Ghostty was closed goes ahead once it's running.
             self.restore.ghosttyRead(inventory)
-            guard self.panel.isVisible else { self.panel.prewarm(); return }
+            guard self.panel.isVisible else { return }
             self.panel.model.update(inventory, operations: operations)
-            self.panel.model.autosave = self.panel.autosaveNote()
+            self.panel.recaps.refresh(inventory, saved: self.restore.savedSessionIDs)
+            // The restores first: they decide which set the open tabs' card stands for.
             self.restore.refresh(inventory)
+            self.panel.model.autosave = self.panel.autosaveNote()
         }
         // Joined tabs Pause All disconnected show as paused.
         store.decorateDetached = { [weak self] in self?.pause.decorateDetached($0) ?? $0 }
@@ -84,12 +103,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { self.settingsWindow.show(store: self.settings) }
         }
         if CommandLine.arguments.contains("--show") {
-            DispatchQueue.main.async { self.statusItem.button?.performClick(nil) }
+            DispatchQueue.main.async { self.panel.show() }
         }
     }
 
+    // Clicking the Dock icon with nothing showing brings the window back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showSettings()
+        if !flag { panel.show() }
         return true
     }
 
@@ -129,6 +149,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editItem.submenu = edit
         main.addItem(editItem)
 
+        // Every toolbar-level command is in the menu bar too: the Open Tabs heading's two.
+        let tabsItem = NSMenuItem()
+        let tabs = NSMenu(title: "Tabs")
+        let restartAll = tabs.addItem(withTitle: "Restart All", action: #selector(restartAll), keyEquivalent: "")
+        restartAll.target = self
+        let saveAll = tabs.addItem(withTitle: "Save All", action: #selector(saveAll), keyEquivalent: "s")
+        saveAll.target = self
+        tabsItem.submenu = tabs
+        main.addItem(tabsItem)
+
         let windowItem = NSMenuItem()
         let windows = NSMenu(title: "Window")
         windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -150,20 +180,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let work = workUnderWay {
             let alert = NSAlert()
             alert.messageText = work
-            alert.informativeText = "Let it finish, then quit. It carries on with the menu closed."
+            alert.informativeText = "Let it finish, then quit. It carries on with the window closed."
             alert.runModal()
             return .terminateCancel
         }
         return .terminateNow
     }
 
-    @objc private func togglePanel() {
-        if let button = statusItem.button { panel.toggle(relativeTo: button) }
+    @objc private func togglePanel() { panel.toggle() }
+    @objc private func restartAll() { panel.restartAll() }
+    @objc private func saveAll() { panel.saveAll() }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(restartAll): return panel.canRestartAll
+        case #selector(saveAll): return panel.canSaveAll
+        default: return true
+        }
     }
-    @objc private func showSettings() {
-        panel.closeForSettings()
-        settingsWindow.show(store: settings)
-    }
+    @objc private func showSettings() { settingsWindow.show(store: settings) }
     @objc private func quit() { NSApplication.shared.terminate(nil) }
 }
 
